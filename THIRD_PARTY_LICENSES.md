@@ -39,6 +39,6 @@ Third-party libraries, upstream protocol references, toolchain containers, and b
 ## Upstream & Architectural References
 
 - **kikoeru-express**: https://github.com/Number178/kikoeru-express — Backend media server REST API protocol (`/api/auth/me`, `/api/works`, `/api/tracks/:id`, `/api/cover/:id`, `/api/media/check-lrc/:id/:index`, `/api/media/stream/:id/:index`).
-- **LoveRetro/tg5040-toolchain**: `ghcr.io/loveretro/tg5040-toolchain:latest` — AArch64 cross-compilation Docker toolchain targeting Allwinner A133P (`tg5040` / `tg3040`) Stock OS.
-- **Ponjen/Vibe**: https://github.com/Ponjen/Vibe — Reference for Trimui Brick SDL2 UI/platform/launch architecture as well as shared font (`/mnt/SDCARD/Apps/Vibe/fonts/`) and `ffmpeg` (`/mnt/SDCARD/Apps/Vibe/bin/ffmpeg`) fallback paths.
+- **LoveRetro/tg5040-toolchain**: https://github.com/LoveRetro/tg5040-toolchain (`ghcr.io/loveretro/tg5040-toolchain:latest`) — AArch64 cross-compilation Docker toolchain targeting Allwinner A133P (`tg5040` / `tg3040`) Stock OS.
+- **Ponjen/Vibe**: https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick — Reference for Trimui Brick SDL2 UI/platform/launch architecture as well as shared font (`/mnt/SDCARD/Apps/Vibe/fonts/`) and `ffmpeg` (`/mnt/SDCARD/Apps/Vibe/bin/ffmpeg`) fallback paths.
 - **hugorosario/BrickTools**: https://github.com/hugorosario/BrickTools — Reference for Trimui Brick LED daemon (`led_daemon.sh`) and CPU governor (`cpumax_boot.sh`) coexistence on Stock OS.

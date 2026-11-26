@@ -4,6 +4,14 @@
 
 ---
 
+## 📸 界面预览
+
+| 作品浏览 | 播放与同步字幕 |
+| :---: | :---: |
+| ![作品浏览](docs/preview_works.png) | ![播放与同步字幕](docs/preview_now.png) |
+
+---
+
 ## 核心特性
 
 - **原生手柄交互与高清中文排版**：`1024×768` 界面，内置字体纹理缓存与 CJK 按字符智能换行，纯手柄全链路操作。
@@ -81,7 +89,7 @@
    > **安全提示**：当前客户端仅通过**明文 HTTP** 与 `kikoeru-express` 通信，**请仅在受信任的局域网（LAN）或 WireGuard / Tailscale 等加密内网隧道中使用**，切勿在公共网络直接暴露明文接口。
 3. **内置 `ffmpeg` 与回退机制**：
    - Release 包已随附 `Kikoeru/bin/ffmpeg`（`launch.sh` 启动时会自动赋予可执行权限）。
-   - 若自行从源码编译且未放入 `pkg/bin/ffmpeg`，可将适用于 `aarch64` Linux 的静态编译版 `ffmpeg`（如 [johnvansickle.com/ffmpeg](https://johnvansickle.com/ffmpeg/)）放入 `Kikoeru/bin/ffmpeg`；如果同一张 TF 卡中已安装 [Vibe](https://github.com/Ponjen/Vibe)，程序也会自动回退调用 `/mnt/SDCARD/Apps/Vibe/bin/ffmpeg`。
+   - 若自行从源码编译且未放入 `pkg/bin/ffmpeg`，可将适用于 `aarch64` Linux 的静态编译版 `ffmpeg`（如 [johnvansickle.com/ffmpeg](https://johnvansickle.com/ffmpeg/)）放入 `Kikoeru/bin/ffmpeg`；如果同一张 TF 卡中已安装 [Vibe](https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick)，程序也会自动回退调用 `/mnt/SDCARD/Apps/Vibe/bin/ffmpeg`。
 
 ---
 
@@ -128,7 +136,7 @@ docker run --rm -v "$PWD:/work" ghcr.io/loveretro/tg5040-toolchain:latest bash /
 - [stb_image](https://github.com/nothings/stb)（v2.34，MIT / Public Domain）— 封面图片内存解码
 - [SDL2 & SDL2_ttf](https://www.libsdl.org/)（zlib）— 图形渲染、音频输出与字体排版
 - [LoveRetro/tg5040-toolchain](https://github.com/LoveRetro/tg5040-toolchain) — AArch64 交叉编译容器环境
-- [Ponjen/Vibe](https://github.com/Ponjen/Vibe) — Trimui Brick UI/平台/启动器架构及共享字体、`ffmpeg` 回退路径参考
+- [Ponjen/Vibe](https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick) — Trimui Brick UI/平台/启动器架构及共享字体、`ffmpeg` 回退路径参考
 - [hugorosario/BrickTools](https://github.com/hugorosario/BrickTools) — Stock OS 灯光守护进程与 CPU 调频共存机制参考
 
 ---
