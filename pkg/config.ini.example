@@ -1,0 +1,4 @@
+server=http://192.168.1.100:8888
+username=your_username
+password=your_password
+# download_dir=./downloads

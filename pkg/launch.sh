@@ -1,0 +1,46 @@
+#!/bin/sh
+APPDIR="$(dirname "$0")"
+cd "$APPDIR" || exit 1
+export LD_LIBRARY_PATH="/usr/trimui/lib:$APPDIR/lib:$LD_LIBRARY_PATH"
+export SDL_NOMOUSE=1
+chmod +x ./kikoeru ./bin/ffmpeg 2>/dev/null || true
+
+STOPPED_FILE=/tmp/kikoeru_stopped_pids
+rm -f "$STOPPED_FILE"
+
+pause_matching() {
+    pat="$1"
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        [ "$pid" = "$$" ] && continue
+        [ -r "$p/cmdline" ] || continue
+        cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+        case "$cmd" in
+            *"$pat"*)
+                if kill -STOP "$pid" 2>/dev/null; then
+                    echo "$pid" >> "$STOPPED_FILE"
+                fi
+                ;;
+        esac
+    done
+}
+
+pause_matching "led_daemon.sh"
+pause_matching "cpumax_boot.sh"
+killall -STOP led_daemon.sh 2>/dev/null || true
+killall -STOP cpumax_boot.sh 2>/dev/null || true
+
+echo "=== launch $(date) ===" >> app.log
+./kikoeru >> app.log 2>&1
+RC=$?
+echo "=== exit rc=$RC ===" >> app.log
+
+if [ -f "$STOPPED_FILE" ]; then
+    while read -r pid; do
+        [ -n "$pid" ] && kill -CONT "$pid" 2>/dev/null || true
+    done < "$STOPPED_FILE"
+    rm -f "$STOPPED_FILE"
+fi
+killall -CONT cpumax_boot.sh 2>/dev/null || true
+killall -CONT led_daemon.sh 2>/dev/null || true
+exit $RC

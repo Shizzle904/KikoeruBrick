@@ -1,0 +1,20 @@
+# Build outputs & binaries
+dist/
+kikoeru
+test_api
+*.o
+*.log
+app.log
+build.log
+build_status.json
+
+# Large / local-only runtime assets & secrets
+pkg/bin/ffmpeg
+pkg/config.ini
+kikoeru.cfg
+led.cfg
+
+# Python / IDE
+__pycache__/
+*.pyc
+.vscode/
