@@ -88,6 +88,7 @@ static void strip_trailing_slashes(char *s)
 static void set_cli_error(KikoeruClient *cli, const char *msg)
 {
     if (cli) {
+        cli->last_http_status = 0;
         safe_copy(cli->last_error, sizeof(cli->last_error), msg ? msg : "unknown error");
     }
 }
@@ -97,6 +98,7 @@ static void set_http_error(KikoeruClient *cli, const char *prefix, int rc, const
     if (!cli) {
         return;
     }
+    cli->last_http_status = (rc == 0 && resp) ? resp->status : 0;
     if (rc != 0) {
         snprintf(cli->last_error, sizeof(cli->last_error), "%s: %s",
                  prefix, resp && resp->error[0] ? resp->error : "transport error");
@@ -278,9 +280,19 @@ static void parse_work_item(const cJSON *w, WorkItem *item)
 
     circle = cJSON_GetObjectItemCaseSensitive(w, "circle");
     if (cJSON_IsObject(circle)) {
+        f = cJSON_GetObjectItemCaseSensitive(circle, "id");
+        if (cJSON_IsNumber(f)) {
+            item->circle_id = (int)f->valuedouble;
+        }
         f = cJSON_GetObjectItemCaseSensitive(circle, "name");
         if (cJSON_IsString(f) && f->valuestring) {
             safe_copy(item->circle, sizeof(item->circle), f->valuestring);
+        }
+    }
+    if (item->circle_id <= 0) {
+        f = cJSON_GetObjectItemCaseSensitive(w, "circle_id");
+        if (cJSON_IsNumber(f)) {
+            item->circle_id = (int)f->valuedouble;
         }
     }
     if (item->circle[0] == '\0') {
@@ -298,8 +310,13 @@ static void parse_work_item(const cJSON *w, WorkItem *item)
             const char *va_name = NULL;
             if (cJSON_IsObject(el)) {
                 cJSON *vn = cJSON_GetObjectItemCaseSensitive(el, "name");
+                cJSON *vid = cJSON_GetObjectItemCaseSensitive(el, "id");
                 if (cJSON_IsString(vn) && vn->valuestring) {
                     va_name = vn->valuestring;
+                }
+                if (item->first_va_id[0] == '\0' && cJSON_IsString(vid) && vid->valuestring && vid->valuestring[0]) {
+                    safe_copy(item->first_va_id, sizeof(item->first_va_id), vid->valuestring);
+                    if (va_name) safe_copy(item->first_va_name, sizeof(item->first_va_name), va_name);
                 }
             } else if (cJSON_IsString(el) && el->valuestring) {
                 va_name = el->valuestring;
@@ -363,10 +380,8 @@ static void parse_work_item(const cJSON *w, WorkItem *item)
     }
 }
 
-int kikoeru_fetch_works(KikoeruClient *cli, KikoeruTab tab, int page, WorkPage *out)
+static int fetch_works_from_url(KikoeruClient *cli, const char *url, int page, WorkPage *out)
 {
-    char url[512];
-    const char *fmt = NULL;
     HttpResponse resp;
     cJSON *root;
     cJSON *pag;
@@ -374,38 +389,9 @@ int kikoeru_fetch_works(KikoeruClient *cli, KikoeruTab tab, int page, WorkPage *
     int rc;
     int n;
 
-    if (!cli || !out) {
-        return -1;
-    }
     memset(out, 0, sizeof(*out));
     cli->last_error[0] = '\0';
-
-    if (page < 1) {
-        page = 1;
-    }
-
-    switch (tab) {
-    case TAB_LATEST:
-        fmt = "%s/api/works?order=created_at&sort=desc&page=%d";
-        break;
-    case TAB_RELEASE:
-        fmt = "%s/api/works?order=release&sort=desc&page=%d";
-        break;
-    case TAB_RANDOM:
-        fmt = "%s/api/works?order=random&page=%d";
-        break;
-    case TAB_HISTORY:
-        fmt = "%s/api/histroy?page=%d&sort=desc";
-        break;
-    case TAB_REVIEW:
-        fmt = "%s/api/review?page=%d";
-        break;
-    default:
-        set_cli_error(cli, "Invalid tab");
-        return -1;
-    }
-
-    snprintf(url, sizeof(url), fmt, cli->cfg.server, page);
+    cli->last_http_status = 0;
 
     rc = http_request("GET", url, cli->token, NULL, NULL, &resp);
     if (rc != 0 || resp.status != 200) {
@@ -427,22 +413,15 @@ int kikoeru_fetch_works(KikoeruClient *cli, KikoeruTab tab, int page, WorkPage *
         cJSON *cp = cJSON_GetObjectItemCaseSensitive(pag, "currentPage");
         cJSON *ps = cJSON_GetObjectItemCaseSensitive(pag, "pageSize");
         cJSON *tc = cJSON_GetObjectItemCaseSensitive(pag, "totalCount");
-        if (cJSON_IsNumber(cp)) {
-            out->current_page = (int)cp->valuedouble;
-        }
-        if (cJSON_IsNumber(ps)) {
-            out->page_size = (int)ps->valuedouble;
-        }
-        if (cJSON_IsNumber(tc)) {
-            out->total_count = (int)tc->valuedouble;
-        }
+        if (cJSON_IsNumber(cp)) out->current_page = (int)cp->valuedouble;
+        if (cJSON_IsNumber(ps)) out->page_size = (int)ps->valuedouble;
+        if (cJSON_IsNumber(tc)) out->total_count = (int)tc->valuedouble;
     }
 
     works = cJSON_GetObjectItemCaseSensitive(root, "works");
     if (!cJSON_IsArray(works) && cJSON_IsArray(root)) {
         works = root;
     }
-
     if (!cJSON_IsArray(works)) {
         cJSON_Delete(root);
         set_cli_error(cli, "Fetch works failed: missing works array");
@@ -466,6 +445,65 @@ int kikoeru_fetch_works(KikoeruClient *cli, KikoeruTab tab, int page, WorkPage *
 
     cJSON_Delete(root);
     return 0;
+}
+
+int kikoeru_fetch_works_seed(KikoeruClient *cli, KikoeruTab tab, int page, int seed, WorkPage *out)
+{
+    char url[512];
+    const char *fmt = NULL;
+
+    if (!cli || !out) return -1;
+    if (page < 1) page = 1;
+
+    switch (tab) {
+    case TAB_LATEST:  fmt = "%s/api/works?order=created_at&sort=desc&page=%d"; break;
+    case TAB_RELEASE: fmt = "%s/api/works?order=release&sort=desc&page=%d"; break;
+    case TAB_RANDOM:
+        if (seed > 0) {
+            snprintf(url, sizeof(url), "%s/api/works?order=random&page=%d&seed=%d",
+                     cli->cfg.server, page, seed);
+            return fetch_works_from_url(cli, url, page, out);
+        }
+        fmt = "%s/api/works?order=random&page=%d";
+        break;
+    case TAB_HISTORY: fmt = "%s/api/histroy?page=%d&sort=desc"; break;
+    case TAB_REVIEW:  fmt = "%s/api/review?page=%d"; break;
+    default:
+        set_cli_error(cli, "Invalid tab");
+        return -1;
+    }
+
+    snprintf(url, sizeof(url), fmt, cli->cfg.server, page);
+    return fetch_works_from_url(cli, url, page, out);
+}
+
+int kikoeru_fetch_works(KikoeruClient *cli, KikoeruTab tab, int page, WorkPage *out)
+{
+    return kikoeru_fetch_works_seed(cli, tab, page, 0, out);
+}
+
+int kikoeru_fetch_works_filtered(KikoeruClient *cli, WorkFilterKind fkind,
+                                 const char *filter_id, int page, WorkPage *out)
+{
+    char url[512];
+    char enc_id[192];
+
+    if (!cli || !out || !filter_id || !filter_id[0]) return -1;
+    if (page < 1) page = 1;
+
+    http_url_encode(filter_id, enc_id, sizeof(enc_id));
+    if (fkind == WORK_FILTER_CIRCLE) {
+        snprintf(url, sizeof(url), "%s/api/circles/%s/works?page=%d&order=release&sort=desc",
+                 cli->cfg.server, enc_id, page);
+    } else if (fkind == WORK_FILTER_VA) {
+        snprintf(url, sizeof(url), "%s/api/vas/%s/works?page=%d&order=release&sort=desc",
+                 cli->cfg.server, enc_id, page);
+    } else {
+        set_cli_error(cli, "Invalid filter kind");
+        return -1;
+    }
+
+    return fetch_works_from_url(cli, url, page, out);
 }
 
 void kikoeru_work_page_free(WorkPage *p)
@@ -783,23 +821,16 @@ int kikoeru_fetch_lrc(KikoeruClient *cli, int work_id, int track_index, LyricLis
             }
         }
 
+        out->lines[out->count].text = xstrdup(main_txt);
+        if (!out->lines[out->count].text) {
+            kikoeru_lyric_list_free(out);
+            cJSON_Delete(root);
+            set_cli_error(cli, "Out of memory");
+            return -1;
+        }
         if (ext_txt) {
-            size_t mlen = strlen(main_txt);
-            size_t elen = strlen(ext_txt);
-            char *joined = (char *)malloc(mlen + 3 + elen + 1);
-            if (!joined) {
-                kikoeru_lyric_list_free(out);
-                cJSON_Delete(root);
-                set_cli_error(cli, "Out of memory");
-                return -1;
-            }
-            memcpy(joined, main_txt, mlen);
-            memcpy(joined + mlen, " / ", 3);
-            memcpy(joined + mlen + 3, ext_txt, elen + 1);
-            out->lines[out->count].text = joined;
-        } else {
-            out->lines[out->count].text = xstrdup(main_txt);
-            if (!out->lines[out->count].text) {
+            out->lines[out->count].trans = xstrdup(ext_txt);
+            if (!out->lines[out->count].trans) {
                 kikoeru_lyric_list_free(out);
                 cJSON_Delete(root);
                 set_cli_error(cli, "Out of memory");
@@ -832,6 +863,7 @@ void kikoeru_lyric_list_free(LyricList *l)
     }
     for (int i = 0; i < l->count; i++) {
         free(l->lines[i].text);
+        free(l->lines[i].trans);
     }
     free(l->lines);
     memset(l, 0, sizeof(*l));
@@ -882,5 +914,69 @@ int kikoeru_fetch_cover(KikoeruClient *cli, int work_id, const char *type,
 
     *data = resp.body;
     *len = resp.len;
+    return 0;
+}
+
+int kikoeru_update_history(KikoeruClient *cli, const HistorySyncPayload *p)
+{
+    char url[512];
+    char hash_buf[64];
+    char stream_buf[128];
+    cJSON *root;
+    cJSON *st;
+    cJSON *qarr;
+    cJSON *qitem;
+    char *req_body;
+    HttpResponse resp;
+    int rc;
+
+    if (!cli || !p || cli->cfg.server[0] == '\0' || cli->token[0] == '\0' || p->work_id <= 0) {
+        return -1;
+    }
+    cli->last_error[0] = '\0';
+    cli->last_http_status = 0;
+
+    snprintf(url, sizeof(url), "%s/api/histroy", cli->cfg.server);
+    snprintf(hash_buf, sizeof(hash_buf), "%d/%d", p->work_id, p->track_index);
+    snprintf(stream_buf, sizeof(stream_buf), "/api/media/stream/%d/%d", p->work_id, p->track_index);
+
+    root = cJSON_CreateObject();
+    if (!root) return -1;
+
+    cJSON_AddNumberToObject(root, "work_id", p->work_id);
+    cJSON_AddNumberToObject(root, "file_index", p->queue_index >= 0 ? p->queue_index : 0);
+    cJSON_AddStringToObject(root, "file_name", p->file_name);
+    cJSON_AddNumberToObject(root, "play_time", p->play_time >= 0.0 ? p->play_time : 0.0);
+    cJSON_AddNumberToObject(root, "total_time", p->total_time >= 0.0 ? p->total_time : 0.0);
+
+    st = cJSON_CreateObject();
+    qarr = cJSON_CreateArray();
+    qitem = cJSON_CreateObject();
+    cJSON_AddStringToObject(qitem, "type", "audio");
+    cJSON_AddStringToObject(qitem, "hash", hash_buf);
+    cJSON_AddStringToObject(qitem, "title", p->file_name);
+    cJSON_AddNumberToObject(qitem, "duration", p->total_time >= 0.0 ? p->total_time : 0.0);
+    cJSON_AddStringToObject(qitem, "workTitle", p->work_title);
+    cJSON_AddStringToObject(qitem, "mediaStreamUrl", stream_buf);
+    cJSON_AddItemToArray(qarr, qitem);
+
+    cJSON_AddItemToObject(st, "queue", qarr);
+    cJSON_AddNumberToObject(st, "index", 0);
+    cJSON_AddNumberToObject(st, "seconds", p->play_time >= 0.0 ? p->play_time : 0.0);
+    cJSON_AddItemToObject(root, "state", st);
+
+    req_body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!req_body) return -1;
+
+    rc = http_request("PUT", url, cli->token, req_body, "application/json", &resp);
+    free(req_body);
+
+    if (rc != 0 || (resp.status != 200 && resp.status != 201 && resp.status != 204)) {
+        set_http_error(cli, "Update history failed", rc, &resp);
+        http_response_free(&resp);
+        return -1;
+    }
+    http_response_free(&resp);
     return 0;
 }

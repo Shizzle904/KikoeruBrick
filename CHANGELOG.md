@@ -1,27 +1,50 @@
 # Changelog
 
-All notable changes to `KikoeruBrick` are documented in this file.
+All notable changes to **KikoeruBrick** are documented in this file.  
+This project adheres to [Semantic Versioning (SemVer)](https://semver.org/).
 
-## [v1.2.0] - 2026-11-26
+## [1.3.0] - 2026-12-01
 
 ### Added
-- **Local Download Engine & Offline Manager**:
-  - Added streaming file downloader (`http_download_file` in `src/http.h` / `src/http.c`) and persistent download queue engine (`src/download.h` / `src/download.c`).
-  - Press `X` on any work, folder, or audio track to enqueue downloads into `download_dir` (default `./downloads`) with a FAT32-safe `RJ<id>/` directory layout, offline cover art, and cached LRC/VTT/SRT subtitles.
-  - Added `本地` works tab, offline startup fallback when network login fails, and `下载任务管理` queue screen in `Menu` (with progress tracking and work/folder/track deletion).
-  - Expanded host test suite (`src/test_api.c`) to 6 tests covering streaming download, local index persistence, offline tree/cover loading, and cleanup.
-- **Wireless Atomic SSH Deployment**:
-  - Added `scripts/deploy_ssh.py` to deploy `dist/Kikoeru` over Dropbear SSH (`cat > *.tmp && mv -f`) while preserving user runtime files (`config.ini`, `kikoeru.cfg`, `downloads/`).
+- **动态内存感知 LRU 音频缓存池 & 43 秒滞回环形缓冲**：
+  - 实时检测 `/proc/meminfo` 可用内存与 `/tmp`（tmpfs）余量，固定保留 `160 MB` 安全留白与 `128 MB` 实时 OOM 红线，动态池上限可达 ~`320–360 MB`（支持整首 ~300MB 无损 WAV 完整缓存），最多缓存 12 轨并自动向后预读 3 轨。
+  - 进程内 PCM 环形缓冲扩容至 `43.69 秒`（8 MB RAM），采用 25% 低水位滞回唤醒，大幅降低流媒体场景下 WiFi 射频与 CPU 唤醒频率。
+- **独立「息屏省电」多档位模式**：
+  - 新增 4 档息屏省电策略：`关闭` / `轻度 (816M·4核)` / `均衡 (600M·3核)` / `极致 (408M·双核·关灯)`，息屏自动降频与离线多余核心，亮屏与退出自动恢复全核与原亮屏 CPU 档位（`launch.sh` 同步兜底恢复）。
+- **离线模式（自动切换 + 菜单开关）**：
+  - 启动无活动 WiFi 或连续 3 次连接服务器失败时自动转入离线模式并切换至「本地」页签；功能菜单新增「离线模式」开关（无下载任务时自动软关 WiFi，关闭开关或退出程序自动恢复）。
+- **睡眠定时与到时操作拆分**：
+  - 支持 `15/30/45/60 分钟`、`播完本轨`、`播完本作` 定时模式，配合最后 15 秒平滑淡出；
+  - 新增并列项「到时操作」，可选 `暂停播放` 或 `保存并关机`（安全保存续播进度并执行 `/sbin/poweroff`）。
+- **断点续播追踪与后端历史同步**：
+  - 本地 `resume.json` 持久化最近 48 部作品的播放位置；作品列表、目录各级父文件夹与目标音轨均显示 `续播` 追踪徽章；
+  - 打开续播音轨默认从 `00:00` 播放并弹出 8 秒 `按 A 跳转续播` 提示条，确认后才跳转；
+  - 接入 `PUT /api/histroy` 异步同步播放历史至服务端（含 401 静默重登重试）。
+- **封面圆角渐变光效与声动响应**：
+  - 主界面选中作品封面采用破框放大（`1.22×`）+ Z-Order 置顶渲染 + 主题色 3 段渐变 SDF 外发光；
+  - 播放页与暗夜床头模式封面环绕大半径音频响应光晕（`46→74px`）与 `3px` 渐变高光边，随左右声道实时 VU 电平动态呼吸。
+- **更多交互与视觉体验提升**：
+  - 播放页新增 `X` 快捷控制面板（队列选轨、顺序/单曲/列表循环、字幕时间偏移 `±0.5s`、睡眠定时与到时操作、下载当前作品）；
+  - 暗夜床头模式新增**双击 `A` 暂停/继续**，封面下方新增极低亮度时钟、电量、曲目序号与定时倒计时；
+  - 播放页新增 40×40 盒式模糊封面氛围背景、对称双声道 5 柱 VU 律动条、进度条圆点滑块与 300ms 防抖快进目标预览气泡；
+  - 支持双语字幕原文/译文分行显示、目录选中行超长标题走马灯、目录层级栈光标/滚动记忆、底部迷你播放条；
+  - 作品 `X` 弹窗新增**同社团/同声优关联筛选**、**快速跳页**、**本地作品多维排序**（最近下载 / 占用空间 / RJ 编号）；
+  - 「随机」页签接入动态 `seed` 实现真随机，支持 `L2/R2`、`X` 弹窗或 `Menu` 随时换一批。
 
-### Fixed
-- **Stock OS RGB LED Sync Regression (`src/platform.c`)**:
-  - Fixed hardware LEDs staying frozen on BrickTools's last effect/color (`anim_frames_enable == 1` left by `MainUI` / `hardwareservice` blocked kernel `frame_hex` hardware flushes).
-  - Updated `led_disable_effects()` to clear `anim_frames_enable=0`, `effect_enable=0`, `enable=1`, and all 6 LED zones (`m`, `f1`, `f2`, `lr`, `l`, `r`).
-  - Updated `platform_led_init()` / `platform_led_shutdown()` to save and restore `anim_frames_enable`, updated `frame_hex` writes to end with a trailing space per `/sys/class/led_anim/help`, and added drift self-healing for `effect_enable`, `anim_frames_enable`, and `enable`.
+### Changed
+- **音频链路对齐原生 `48000 Hz` & 暂停自动挂起设备**：输出采样率对齐 Trimui Brick ALSA 原生 `48000 Hz` 消除双重软重采样；空闲/暂停/播完 `1.5s` 后自动挂起声卡 DMA（`SDL_PauseAudioDevice(dev, 1)`）。
+- **渲染与缓存架构全面优化**：
+  - 主循环改为脏标记按需渲染 + `SDL_WaitEventTimeout` 事件唤醒，息屏且关灯时自动停算 VU、主循环休眠拉长至 `500ms`、状态轮询降至 `15s`、周期落盘/同步拉长至 `5 分钟`；
+  - 消除目录页每帧文件系统 `stat()` / `meta.json` 重复 I/O；
+  - 文本纹理缓存升级为 512 槽 8-way 组相联 LRU + 256 槽宽度缓存 + `O(log L)` 二分截断；
+  - 9-Slice 抗锯齿圆角与像素级 `ui_round_outline()` 全面替换直角边框，新增图形化 WiFi/电池图标与底栏按键胶囊；
+  - 2 路并发封面加载 + LIFO 翻页优先队列 + `./cache/covers/` 磁盘缩略图缓存（`160px` 高清解码）；
+  - HTTP 下载支持 `Range` / `206` 断点续传与 401 静默重登重试；`launch.sh` 增加 512KB 日志轮转。
+- **菜单排版整理**：重新归类并排序功能菜单与各 `X` 快捷弹窗选项，相关项临近成组、高频项置顶、危险/退出操作置底。
 
-## [v1.1.0] - 2026-11-26
+---
 
-### Added & Fixed
-- Pause/resume BrickTools `led_daemon.sh` and `cpumax_boot.sh` via `/proc/[0-9]*/cmdline` matching in `pkg/launch.sh` and add runtime `led_override` toggle.
-- Added `START` dim bedside focus mode (low hardware backlight + black dimming veil + locked anti-accidental keys).
-- Added 5-level CPU frequency governor selector in `Menu` with automatic exit restore.
+## [1.2.0] - 2026-11-26
+
+### Added
+- 首个公开稳定版本：6 大作品分类页签、多级目录浏览、后台离线下载与任务管理、`ffmpeg` 无缝音频播放与 LRC/VTT/SRT 字幕、暗夜床头模式、`/dev/disp` 安全息屏、立体声 VU RGB 灯效及 5 档 CPU 调频。

@@ -82,4 +82,24 @@ CpuMode     platform_cpu_get_mode(void);
 const char *platform_cpu_mode_label(CpuMode mode);
 int         platform_cpu_applied_mhz(void);
 
+/* Screen-off power-saving profile (auto DVFS + CPU hotplug on screen off, auto restore on wake) */
+typedef enum {
+    ECO_MODE_OFF = 0,       /* 关闭（息屏不降频不关核） */
+    ECO_MODE_LIGHT,         /* 轻度（816MHz 全核 + 合并唤醒） */
+    ECO_MODE_BALANCED,      /* 均衡（600MHz 3核 + 合并唤醒） */
+    ECO_MODE_EXTREME,       /* 极致（408MHz 双核 + 息屏关灯） */
+    ECO_MODE_COUNT
+} EcoMode;
+
+void        platform_eco_set_mode(EcoMode mode);
+EcoMode     platform_eco_get_mode(void);
+const char *platform_eco_mode_label(EcoMode mode);
+
+/* WiFi connectivity & offline rfkill control + clean system poweroff */
+int         platform_wifi_is_connected(void);
+void        platform_wifi_set_blocked(int blocked);
+int         platform_wifi_is_blocked(void);
+void        platform_wifi_shutdown(void);
+void        platform_poweroff(void);
+
 #endif

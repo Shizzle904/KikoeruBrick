@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -797,7 +798,7 @@ static int build_redirect_url(const ParsedUrl *cur, const char *location, char *
 
 static int open_http_response(const char *method, const ParsedUrl *u,
                               const char *bearer_token, const char *body,
-                              const char *content_type,
+                              const char *content_type, uint64_t range_start,
                               int *fd_out, uint8_t **hdr_buf_out,
                               size_t *hdr_len_out, size_t *hdr_end_out,
                               size_t *sep_len_out, ParsedHeaders *ph_out,
@@ -863,6 +864,18 @@ static int open_http_response(const char *method, const ParsedUrl *u,
         if (n < 0 || (size_t)n >= req_cap - req_len) {
             free(req_buf);
             snprintf(err_out, err_sz, "Authorization header too large");
+            close(fd);
+            return -1;
+        }
+        req_len += (size_t)n;
+    }
+
+    if (range_start > 0) {
+        n = snprintf(req_buf + req_len, req_cap - req_len,
+                     "Range: bytes=%llu-\r\n", (unsigned long long)range_start);
+        if (n < 0 || (size_t)n >= req_cap - req_len) {
+            free(req_buf);
+            snprintf(err_out, err_sz, "Range header too large");
             close(fd);
             return -1;
         }
@@ -999,7 +1012,7 @@ static int perform_single_http(const char *method, const ParsedUrl *u,
     size_t sep_len = 0;
     SockReader sr;
 
-    if (open_http_response(method, u, bearer_token, body, content_type,
+    if (open_http_response(method, u, bearer_token, body, content_type, 0,
                            &fd, &hdr_buf, &hdr_len, &hdr_end, &sep_len,
                            ph_out, out->error, sizeof(out->error)) < 0) {
         return -1;
@@ -1359,7 +1372,8 @@ static int stream_to_file_chunked(int fd, uint8_t *hdr_buf, size_t hdr_len,
 }
 
 static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
-                                     int has_len, uint64_t content_len, FILE *fp,
+                                     int has_len, uint64_t content_len,
+                                     uint64_t resume_offset, FILE *fp,
                                      HttpProgressFn cb, void *ud,
                                      char *err_out, size_t err_sz)
 {
@@ -1369,10 +1383,10 @@ static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
         return -1;
     }
 
-    uint64_t total_hint = has_len ? content_len : 0;
+    uint64_t total_hint = has_len ? (resume_offset + content_len) : 0;
     uint64_t downloaded = 0;
 
-    if (cb && cb(0, total_hint, ud) != 0) {
+    if (cb && cb(resume_offset, total_hint, ud) != 0) {
         free(io_buf);
         snprintf(err_out, err_sz, "Cancelled");
         return -2;
@@ -1388,7 +1402,7 @@ static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
             return -1;
         }
         downloaded += (uint64_t)take;
-        if (cb && cb(downloaded, total_hint, ud) != 0) {
+        if (cb && cb(resume_offset + downloaded, total_hint, ud) != 0) {
             free(io_buf);
             snprintf(err_out, err_sz, "Cancelled");
             return -2;
@@ -1402,7 +1416,7 @@ static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
             if (rem < want) want = (size_t)rem;
         }
         int ab = 0;
-        ssize_t n = recv_poll_cancel(fd, io_buf, want, cb, downloaded, total_hint, ud, &ab);
+        ssize_t n = recv_poll_cancel(fd, io_buf, want, cb, resume_offset + downloaded, total_hint, ud, &ab);
         if (n == -2 || ab) {
             free(io_buf);
             snprintf(err_out, err_sz, "Cancelled");
@@ -1417,7 +1431,8 @@ static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
             if (has_len && downloaded < content_len) {
                 free(io_buf);
                 snprintf(err_out, err_sz, "Unexpected EOF (%llu/%llu)",
-                         (unsigned long long)downloaded, (unsigned long long)content_len);
+                         (unsigned long long)(resume_offset + downloaded),
+                         (unsigned long long)(resume_offset + content_len));
                 return -1;
             }
             break;
@@ -1427,7 +1442,7 @@ static int stream_to_file_len_or_eof(int fd, const uint8_t *pre, size_t pre_len,
             return -1;
         }
         downloaded += (uint64_t)n;
-        if (cb && cb(downloaded, total_hint, ud) != 0) {
+        if (cb && cb(resume_offset + downloaded, total_hint, ud) != 0) {
             free(io_buf);
             snprintf(err_out, err_sz, "Cancelled");
             return -2;
@@ -1456,9 +1471,18 @@ int http_download_file(const char *url, const char *bearer_token,
         return -1;
     }
 
+    uint64_t existing_bytes = 0;
+    {
+        struct stat st;
+        if (stat(dst_path, &st) == 0 && st.st_size > 0) {
+            existing_bytes = (uint64_t)st.st_size;
+        }
+    }
+
     snprintf(cur_url, sizeof(cur_url), "%s", url);
 
-    for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
+    int range_retried = 0;
+    for (int hop = 0; hop <= HTTP_MAX_REDIRECTS + 1; hop++) {
         ParsedUrl pu;
         ParsedHeaders ph;
         int fd = -1;
@@ -1472,7 +1496,7 @@ int http_download_file(const char *url, const char *bearer_token,
         }
 
         memset(&ph, 0, sizeof(ph));
-        if (open_http_response("GET", &pu, bearer_token, NULL, NULL,
+        if (open_http_response("GET", &pu, bearer_token, NULL, NULL, existing_bytes,
                                &fd, &hdr_buf, &hdr_len, &hdr_end, &sep_len,
                                &ph, ebuf, esz) < 0) {
             return -1;
@@ -1494,14 +1518,24 @@ int http_download_file(const char *url, const char *bearer_token,
             continue;
         }
 
-        if (ph.status != 200) {
+        if (ph.status == 416 && existing_bytes > 0 && !range_retried) {
+            free(hdr_buf);
+            close(fd);
+            unlink(dst_path);
+            existing_bytes = 0;
+            range_retried = 1;
+            continue;
+        }
+
+        int is_resume = (ph.status == 206 && existing_bytes > 0);
+        if (ph.status != 200 && !is_resume) {
             free(hdr_buf);
             close(fd);
             snprintf(ebuf, esz, "HTTP %d", ph.status);
             return -1;
         }
 
-        FILE *fp = fopen(dst_path, "wb");
+        FILE *fp = fopen(dst_path, is_resume ? "ab" : "wb");
         if (!fp) {
             int saved_err = errno;
             free(hdr_buf);
@@ -1524,6 +1558,7 @@ int http_download_file(const char *url, const char *bearer_token,
             size_t pre_len = (body_off < hdr_len) ? (hdr_len - body_off) : 0;
             rc = stream_to_file_len_or_eof(fd, pre, pre_len,
                                            ph.has_content_length, ph.content_length,
+                                           is_resume ? existing_bytes : 0,
                                            fp, progress_cb, userdata, ebuf, esz);
         }
 
@@ -1543,7 +1578,8 @@ int http_download_file(const char *url, const char *bearer_token,
             rc = -1;
         }
 
-        if (rc != 0) {
+        /* On explicit cancel (-2), delete partial file; on network error (-1), keep .part for Range resume */
+        if (rc == -2) {
             unlink(dst_path);
         }
         return rc;

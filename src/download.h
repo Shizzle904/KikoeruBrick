@@ -84,6 +84,7 @@ int  dl_load_local_tree(int work_id, TrackTree *out);
 int  dl_load_local_lrc(int work_id, int track_index, LyricList *out);
 int  dl_read_local_cover(int work_id, int is_main, uint8_t **data, size_t *len);
 void dl_count_subtree_audio(const TrackTree *tree, int node_idx, int *out_total, int *out_local);
+void dl_annotate_tree_local_status(TrackTree *tree);
 int  dl_is_work_downloading(int work_id);
 
 /* Local deletion: returns 0 on success, -2 if work is downloading, -1 on error. */

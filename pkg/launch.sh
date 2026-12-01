@@ -30,6 +30,13 @@ pause_matching "cpumax_boot.sh"
 killall -STOP led_daemon.sh 2>/dev/null || true
 killall -STOP cpumax_boot.sh 2>/dev/null || true
 
+if [ -f app.log ]; then
+    LOG_SZ=$(wc -c < app.log 2>/dev/null || echo 0)
+    if [ "$LOG_SZ" -gt 524288 ] 2>/dev/null; then
+        mv -f app.log app.log.old 2>/dev/null || : > app.log
+    fi
+fi
+
 echo "=== launch $(date) ===" >> app.log
 ./kikoeru >> app.log 2>&1
 RC=$?
@@ -40,6 +47,13 @@ if [ -f "$STOPPED_FILE" ]; then
         [ -n "$pid" ] && kill -CONT "$pid" 2>/dev/null || true
     done < "$STOPPED_FILE"
     rm -f "$STOPPED_FILE"
+fi
+for c in 1 2 3; do
+    echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true
+done
+if [ -f /tmp/kikoeru_wifi_blocked ]; then
+    rfkill unblock wifi 2>/dev/null || true
+    rm -f /tmp/kikoeru_wifi_blocked
 fi
 killall -CONT cpumax_boot.sh 2>/dev/null || true
 killall -CONT led_daemon.sh 2>/dev/null || true

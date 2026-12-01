@@ -725,6 +725,8 @@ static void scan_all_works_internal(int clean_parts)
 
 typedef struct {
     int      job_idx;
+    int      initialized;
+    uint64_t last_lock_ms;
     uint64_t last_ms;
     uint64_t last_bytes;
     double   ewma_bps;
@@ -737,11 +739,23 @@ static int download_progress_cb(uint64_t downloaded, uint64_t total, void *userd
     uint64_t now = now_mono_ms();
     int cancel = 0;
 
+    if (ctx->initialized && downloaded > 0 && !(total > 0 && downloaded >= total) &&
+        (now - ctx->last_lock_ms) < 100ULL) {
+        return 0;
+    }
+    ctx->last_lock_ms = now;
+
     pthread_mutex_lock(&g_dl_mu);
     DlJob *j = &g_jobs[ctx->job_idx];
     if (g_dl_quit || j->cancel_req) {
         cancel = 1;
     } else {
+        if (!ctx->initialized) {
+            ctx->initialized = 1;
+            ctx->prev_reported = downloaded;
+            ctx->last_bytes = downloaded;
+            ctx->last_ms = now;
+        }
         uint64_t delta = (downloaded >= ctx->prev_reported) ? (downloaded - ctx->prev_reported) : 0;
         ctx->prev_reported = downloaded;
         j->cur_bytes = downloaded;
@@ -781,6 +795,9 @@ static int save_lrc_to_disk(int work_id, int track_index, const LyricList *ll)
         cJSON *obj = cJSON_CreateObject();
         cJSON_AddNumberToObject(obj, "time", ll->lines[i].time_ms);
         cJSON_AddStringToObject(obj, "text", ll->lines[i].text ? ll->lines[i].text : "");
+        if (ll->lines[i].trans && ll->lines[i].trans[0]) {
+            cJSON_AddStringToObject(obj, "trans", ll->lines[i].trans);
+        }
         cJSON_AddItemToArray(arr, obj);
     }
     s = cJSON_PrintUnformatted(arr);
@@ -1058,12 +1075,13 @@ static void run_single_job(int job_idx)
             break;
         }
         if (drc != 0) {
-            unlink(part_path);
+            /* Keep part_path on network error so retrying the job resumes via HTTP Range 206 */
             safe_copy(last_err, sizeof(last_err), err_buf[0] ? err_buf : "下载失败");
             pthread_mutex_lock(&g_dl_mu);
             g_jobs[job_idx].failed_tracks++;
             pthread_mutex_unlock(&g_dl_mu);
             if (strstr(last_err, "空间不足") != NULL) {
+                unlink(part_path);
                 disk_full = 1;
                 break;
             }
@@ -1776,6 +1794,7 @@ int dl_load_local_lrc(int work_id, int track_index, LyricList *out)
         cJSON *obj = cJSON_GetArrayItem(arr, i);
         cJSON *tm = cJSON_GetObjectItemCaseSensitive(obj, "time");
         cJSON *tx = cJSON_GetObjectItemCaseSensitive(obj, "text");
+        cJSON *tr = cJSON_GetObjectItemCaseSensitive(obj, "trans");
         const char *s = (cJSON_IsString(tx) && tx->valuestring) ? tx->valuestring : "";
         size_t slen = strlen(s);
         char *cp = (char *)malloc(slen + 1);
@@ -1787,6 +1806,14 @@ int dl_load_local_lrc(int work_id, int track_index, LyricList *out)
         memcpy(cp, s, slen + 1);
         out->lines[out->count].time_ms = cJSON_IsNumber(tm) ? (int)tm->valuedouble : 0;
         out->lines[out->count].text = cp;
+        if (cJSON_IsString(tr) && tr->valuestring && tr->valuestring[0]) {
+            size_t tlen = strlen(tr->valuestring);
+            char *tp = (char *)malloc(tlen + 1);
+            if (tp) {
+                memcpy(tp, tr->valuestring, tlen + 1);
+                out->lines[out->count].trans = tp;
+            }
+        }
         out->count++;
     }
     cJSON_Delete(arr);
@@ -1849,6 +1876,86 @@ void dl_count_subtree_audio(const TrackTree *tree, int node_idx, int *out_total,
     }
     if (out_total) *out_total = tot;
     if (out_local) *out_local = loc;
+}
+
+void dl_annotate_tree_local_status(TrackTree *tree)
+{
+    if (!tree || !tree->nodes || tree->count <= 0) return;
+
+    for (int i = 0; i < tree->count; i++) {
+        tree->nodes[i].is_local = 0;
+        tree->nodes[i].local_track_count = 0;
+        tree->nodes[i].total_track_count = (tree->nodes[i].type == NODE_AUDIO) ? 1 : 0;
+    }
+
+    for (int i = 0; i < tree->count; i++) {
+        if (tree->nodes[i].type != NODE_AUDIO) continue;
+        int p = tree->nodes[i].parent_idx;
+        int guard = 0;
+        while (p >= 0 && p < tree->count && guard++ < 64) {
+            tree->nodes[p].total_track_count += 1;
+            p = tree->nodes[p].parent_idx;
+        }
+    }
+
+    /* Fast O(1) prune: if the work is not in our in-memory local index, zero disk I/O! */
+    int dl_n = 0, tot_n = 0;
+    if (tree->work_id <= 0 || dl_get_work_status(tree->work_id, &dl_n, &tot_n) != 0 || dl_n <= 0) {
+        return;
+    }
+
+    char wdir[DL_MAX_PATH];
+    work_dir_path(tree->work_id, wdir, sizeof(wdir));
+
+    DlMetaDoc doc;
+    int has_doc = 0;
+    pthread_mutex_lock(&g_dl_fs_mu);
+    if (meta_doc_load(tree->work_id, &doc) == 0) {
+        has_doc = 1;
+    }
+    pthread_mutex_unlock(&g_dl_fs_mu);
+
+    if (has_doc) {
+        for (int i = 0; i < tree->count; i++) {
+            TrackNode *tn = &tree->nodes[i];
+            if (tn->type != NODE_AUDIO) continue;
+            for (int j = 0; j < doc.count; j++) {
+                const DlMetaNode *mn = &doc.nodes[j];
+                if (mn->tn.type == NODE_AUDIO && mn->tn.track_index == tn->track_index &&
+                    mn->downloaded && mn->local_file[0]) {
+                    char fpath[DL_MAX_PATH];
+                    struct stat st;
+                    snprintf(fpath, sizeof(fpath), "%s/%s", wdir, mn->local_file);
+                    if (stat(fpath, &st) == 0 && st.st_size > 0) {
+                        tn->is_local = 1;
+                        tn->local_track_count = 1;
+                        tn->local_size = (uint64_t)st.st_size;
+                    }
+                    break;
+                }
+            }
+        }
+        meta_doc_free(&doc);
+    } else {
+        for (int i = 0; i < tree->count; i++) {
+            TrackNode *tn = &tree->nodes[i];
+            if (tn->type != NODE_AUDIO) continue;
+            if (dl_get_local_track_path(tree->work_id, tn->track_index, NULL, 0) == 0) {
+                tn->is_local = 1;
+                tn->local_track_count = 1;
+            }
+        }
+    }
+
+    for (int i = 0; i < tree->count; i++) {
+        if (tree->nodes[i].type != NODE_AUDIO || !tree->nodes[i].is_local) continue;
+        int p = tree->nodes[i].parent_idx;
+        int guard = 0;
+        while (p >= 0 && p < tree->count && guard++ < 64) {
+            tree->nodes[p].local_track_count += 1;
+            p = tree->nodes[p].parent_idx;
+        }
+    }
 }
 
 /* ---------------- Local Deletion ---------------- */

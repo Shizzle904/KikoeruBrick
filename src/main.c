@@ -4,12 +4,15 @@
 #include "kikoeru.h"
 #include "engine.h"
 #include "download.h"
+#include "cJSON.h"
 
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define WIN_W 1024
@@ -52,17 +55,30 @@ static const char *TAB_NAMES[UI_TAB_COUNT] = {
     "最新", "发售", "随机", "历史", "收藏", "本地"
 };
 
-/* ---------------- Toast ---------------- */
+/* ---------------- Toast & Dirty Flag ---------------- */
 static char     g_toast[160];
 static Uint32   g_toast_until = 0;
+static int      g_ui_dirty = 1;
 
 static void show_toast(const char *msg) {
     if (!msg) return;
     snprintf(g_toast, sizeof(g_toast), "%s", msg);
     g_toast_until = SDL_GetTicks() + 2400;
+    g_ui_dirty = 1;
 }
 
-/* ---------------- Settings Persistence (LED & CPU) ---------------- */
+/* ---------------- Settings Persistence (LED, CPU, Eco, Sleep Action) ---------------- */
+typedef enum {
+    SLEEP_ACT_PAUSE = 0,
+    SLEEP_ACT_POWEROFF,
+    SLEEP_ACT_COUNT
+} SleepAction;
+
+static SleepAction g_sleep_action = SLEEP_ACT_PAUSE;
+static int         g_offline_mode = 0;
+static int         g_net_fail_streak = 0;
+static int         g_want_poweroff = 0;
+
 static void settings_load(void) {
     FILE *f = fopen("kikoeru.cfg", "r");
     if (!f) f = fopen("led.cfg", "r");
@@ -76,6 +92,14 @@ static void settings_load(void) {
             if (v >= 0 && v < CPU_MODE_COUNT) {
                 platform_cpu_set_mode((CpuMode)v);
             }
+        } else if (sscanf(line, "eco_mode=%d", &v) == 1) {
+            if (v >= 0 && v < ECO_MODE_COUNT) {
+                platform_eco_set_mode((EcoMode)v);
+            }
+        } else if (sscanf(line, "sleep_action=%d", &v) == 1) {
+            if (v >= 0 && v < SLEEP_ACT_COUNT) {
+                g_sleep_action = (SleepAction)v;
+            }
         }
     }
     fclose(f);
@@ -84,9 +108,11 @@ static void settings_load(void) {
 static void settings_save(void) {
     FILE *f = fopen("kikoeru.cfg.tmp", "w");
     if (!f) return;
-    fprintf(f, "led_override=%d\ncpu_mode=%d\n",
+    fprintf(f, "led_override=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n",
             platform_led_get_override() ? 1 : 0,
-            (int)platform_cpu_get_mode());
+            (int)platform_cpu_get_mode(),
+            (int)platform_eco_get_mode(),
+            (int)g_sleep_action);
     fclose(f);
     rename("kikoeru.cfg.tmp", "kikoeru.cfg");
 }
@@ -102,9 +128,10 @@ static void fmt_time(double sec, char *buf, size_t sz) {
     else       snprintf(buf, sz, "%02d:%02d", m, r);
 }
 
-/* ---------------- Cover LRU Cache + Async Loader ---------------- */
-#define COVER_CACHE_N 32
-#define COVER_QUEUE_N 24
+/* ---------------- Cover LRU Cache + 2x Async Loader + Disk Thumb Cache (P5) ---------------- */
+#define COVER_CACHE_N 48
+#define COVER_QUEUE_N 32
+#define COVER_WORKERS 2
 
 typedef struct {
     int work_id;
@@ -113,9 +140,11 @@ typedef struct {
     int failed;
     Uint32 last_used;
     uint8_t *rgba;
+    uint8_t *blur_rgba;
     int w, h;
     SDL_Color accent;
     SDL_Texture *tex;
+    SDL_Texture *blur_tex;
 } CoverSlot;
 
 typedef struct {
@@ -126,16 +155,57 @@ typedef struct {
 static CoverSlot g_covers[COVER_CACHE_N];
 static CoverReq  g_cqueue[COVER_QUEUE_N];
 static int       g_cq_count = 0;
-static SDL_Texture *g_dead_tex[64];
+static SDL_Texture *g_dead_tex[96];
 static int       g_dead_tex_n = 0;
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ccv = PTHREAD_COND_INITIALIZER;
-static pthread_t g_cover_thr;
+static pthread_t g_cover_thr[COVER_WORKERS];
 static int       g_cover_quit = 0;
+static volatile uint32_t g_cover_gen = 0;
 static KikoeruClient g_cover_cli;
 
+static int cover_disk_cache_read(int work_id, uint8_t **data, size_t *len) {
+    char p[128];
+    snprintf(p, sizeof(p), "./cache/covers/%d_thumb.img", work_id);
+    struct stat st;
+    if (stat(p, &st) != 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) return -1;
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    uint8_t *buf = malloc((size_t)st.st_size);
+    if (!buf) { fclose(f); return -1; }
+    size_t nr = fread(buf, 1, (size_t)st.st_size, f);
+    fclose(f);
+    if (nr != (size_t)st.st_size) { free(buf); return -1; }
+    *data = buf;
+    *len = nr;
+    return 0;
+}
+
+static void cover_disk_cache_write(int work_id, const uint8_t *data, size_t len) {
+    if (!data || len == 0 || len > 2 * 1024 * 1024) return;
+    mkdir("./cache", 0755);
+    mkdir("./cache/covers", 0755);
+    char tmp[144], dst[128];
+    snprintf(dst, sizeof(dst), "./cache/covers/%d_thumb.img", work_id);
+    snprintf(tmp, sizeof(tmp), "./cache/covers/%d_thumb.tmp", work_id);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    if (fwrite(data, 1, len, f) == len && fflush(f) == 0 && fclose(f) == 0) {
+        rename(tmp, dst);
+    } else {
+        fclose(f);
+        unlink(tmp);
+    }
+}
+
+static void cover_clear_queue(void) {
+    pthread_mutex_lock(&g_cmu);
+    g_cq_count = 0;
+    pthread_mutex_unlock(&g_cmu);
+}
+
 static void cover_drain_dead_textures(void) {
-    SDL_Texture *local[64];
+    SDL_Texture *local[96];
     int n = 0;
     pthread_mutex_lock(&g_cmu);
     if (g_dead_tex_n > 0) {
@@ -170,12 +240,17 @@ static int cover_alloc_slot_locked(void) {
         }
     }
     if (g_covers[best].tex) {
-        if (g_dead_tex_n < 64) {
+        if (g_dead_tex_n < 96) {
             g_dead_tex[g_dead_tex_n++] = g_covers[best].tex;
         }
-        /* If g_dead_tex is full, avoid non-main-thread SDL_DestroyTexture; wait for drain */
+    }
+    if (g_covers[best].blur_tex) {
+        if (g_dead_tex_n < 96) {
+            g_dead_tex[g_dead_tex_n++] = g_covers[best].blur_tex;
+        }
     }
     free(g_covers[best].rgba);
+    free(g_covers[best].blur_rgba);
     memset(&g_covers[best], 0, sizeof(CoverSlot));
     return best;
 }
@@ -203,17 +278,29 @@ static void *cover_thread_fn(void *arg) {
         uint8_t *raw = NULL;
         size_t raw_len = 0;
         const char *type = req.is_main ? "main" : "240x240";
+        int from_net = 0;
         int rc = dl_read_local_cover(req.work_id, req.is_main, &raw, &raw_len);
-        if (rc != 0) {
+        if (rc != 0 && !req.is_main) {
+            rc = cover_disk_cache_read(req.work_id, &raw, &raw_len);
+        }
+        if (rc != 0 && !g_offline_mode) {
             rc = kikoeru_fetch_cover(&local_cli, req.work_id, type, &raw, &raw_len);
+            if (rc == 0) from_net = 1;
+        }
+        if (from_net && !req.is_main && raw && raw_len > 0) {
+            cover_disk_cache_write(req.work_id, raw, raw_len);
         }
         uint8_t *rgba = NULL;
+        uint8_t *blur_rgba = NULL;
         int iw = 0, ih = 0;
         SDL_Color accent = COL_ACCENT;
         if (rc == 0 && raw && raw_len > 0) {
-            int target = req.is_main ? 380 : 128;
-            int radius = req.is_main ? 18 : 10;
+            int target = req.is_main ? 380 : 160;
+            int radius = req.is_main ? 18 : 12;
             rgba = ui_decode_image_rgba(raw, raw_len, target, radius, &iw, &ih, &accent);
+            if (rgba && req.is_main) {
+                blur_rgba = ui_make_blur_rgba(rgba, iw, ih, 40);
+            }
         }
         free(raw);
 
@@ -226,12 +313,15 @@ static void *cover_thread_fn(void *arg) {
             s->valid = 1;
             s->failed = (rgba == NULL);
             s->rgba = rgba;
+            s->blur_rgba = blur_rgba;
             s->w = iw;
             s->h = ih;
             s->accent = accent;
             s->last_used = SDL_GetTicks();
+            g_cover_gen++;
         } else {
             free(rgba);
+            free(blur_rgba);
         }
         pthread_mutex_unlock(&g_cmu);
     }
@@ -251,10 +341,16 @@ static void cover_enqueue(int work_id, int is_main) {
             return;
         }
     }
-    if (g_cq_count < COVER_QUEUE_N) {
-        g_cqueue[g_cq_count++] = (CoverReq){ work_id, is_main };
-        pthread_cond_signal(&g_ccv);
+    /* LIFO / visible-first: insert at head so current visible covers always load first */
+    if (g_cq_count >= COVER_QUEUE_N) {
+        g_cq_count = COVER_QUEUE_N - 1;
     }
+    if (g_cq_count > 0) {
+        memmove(&g_cqueue[1], &g_cqueue[0], (size_t)g_cq_count * sizeof(CoverReq));
+    }
+    g_cqueue[0] = (CoverReq){ work_id, is_main };
+    g_cq_count++;
+    pthread_cond_signal(&g_ccv);
     pthread_mutex_unlock(&g_cmu);
 }
 
@@ -277,6 +373,26 @@ static SDL_Texture *cover_get_tex(int work_id, int is_main, SDL_Color *out_accen
     }
     pthread_mutex_unlock(&g_cmu);
     if (idx < 0) cover_enqueue(work_id, is_main);
+    return ret;
+}
+
+static SDL_Texture *cover_get_blur_tex(int work_id) {
+    SDL_Texture *ret = NULL;
+    pthread_mutex_lock(&g_cmu);
+    int idx = cover_find_slot_locked(work_id, 1);
+    if (idx >= 0) {
+        CoverSlot *s = &g_covers[idx];
+        s->last_used = SDL_GetTicks();
+        if (!s->failed) {
+            if (!s->blur_tex && s->blur_rgba) {
+                s->blur_tex = ui_tex_from_rgba(s->blur_rgba, 40, 40);
+                free(s->blur_rgba);
+                s->blur_rgba = NULL;
+            }
+            ret = s->blur_tex;
+        }
+    }
+    pthread_mutex_unlock(&g_cmu);
     return ret;
 }
 
@@ -309,50 +425,62 @@ static void cover_shutdown(void) {
     g_cover_quit = 1;
     pthread_cond_broadcast(&g_ccv);
     pthread_mutex_unlock(&g_cmu);
-    pthread_join(g_cover_thr, NULL);
+    for (int i = 0; i < COVER_WORKERS; i++) {
+        pthread_join(g_cover_thr[i], NULL);
+    }
     cover_drain_dead_textures();
     for (int i = 0; i < COVER_CACHE_N; i++) {
         if (g_covers[i].tex) SDL_DestroyTexture(g_covers[i].tex);
+        if (g_covers[i].blur_tex) SDL_DestroyTexture(g_covers[i].blur_tex);
         free(g_covers[i].rgba);
+        free(g_covers[i].blur_rgba);
     }
     memset(g_covers, 0, sizeof(g_covers));
 }
 
-/* ---------------- Async API Worker ---------------- */
-typedef enum {
-    API_TASK_NONE = 0,
-    API_TASK_LOGIN_WORKS,
-    API_TASK_WORKS,
-    API_TASK_TRACKS,
-    API_TASK_LRC
-} ApiTaskKind;
-
+/* ---------------- Async API Worker (P5: separate slots + generation guards) ---------------- */
 static pthread_mutex_t g_amu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_acv = PTHREAD_COND_INITIALIZER;
 static pthread_t       g_api_thr;
 static int             g_api_quit = 0;
 
-static ApiTaskKind g_req_kind = API_TASK_NONE;
-static KikoeruTab  g_req_tab = TAB_LATEST;
-static int         g_req_page = 1;
-static int         g_req_work_id = 0;
-static int         g_req_track_idx = 0;
-static int         g_req_gen = 0;
+static int            g_pend_works = 0; /* 0=none, 1=works, 2=login_works */
+static KikoeruTab     g_req_tab = TAB_LATEST;
+static int            g_req_page = 1;
+static int            g_req_seed = 0;
+static WorkFilterKind g_req_fkind = WORK_FILTER_NONE;
+static char           g_req_fid[96] = "";
+static int            g_works_req_gen = 0;
+
+static int         g_pend_tracks = 0;
+static int         g_req_tracks_wid = 0;
+static int         g_tracks_req_gen = 0;
+
+static int                g_pend_lrc = 0;
+static int                g_req_lrc_wid = 0;
+static int                g_req_lrc_tidx = 0;
+static int                g_lrc_req_gen = 0;
+
+static int                g_pend_hist = 0;
+static HistorySyncPayload g_req_hist;
 
 /* Completed results delivered to main thread */
 static KikoeruClient g_api_cli;
 static int         g_works_ready = 0;
+static int         g_works_res_gen = 0;
 static int         g_works_rc = 0;
 static KikoeruTab  g_res_tab = TAB_LATEST;
 static WorkPage    g_res_works;
 static char        g_res_works_err[256];
 
 static int         g_tracks_ready = 0;
+static int         g_tracks_res_gen = 0;
 static int         g_tracks_rc = 0;
 static TrackTree   g_res_tracks;
 static char        g_res_tracks_err[256];
 
 static int         g_lrc_ready = 0;
+static int         g_lrc_res_gen = 0;
 static int         g_lrc_work_id = 0;
 static int         g_lrc_track_idx = -1;
 static LyricList   g_res_lrc;
@@ -362,32 +490,44 @@ static volatile int g_api_busy_tracks = 0;
 static volatile int g_api_busy_lrc = 0;
 
 static void api_post_login_works(KikoeruTab tab, int page) {
+    cover_clear_queue();
     pthread_mutex_lock(&g_amu);
-    g_req_kind = API_TASK_LOGIN_WORKS;
+    g_pend_works = 2;
     g_req_tab = tab;
     g_req_page = page;
-    g_req_gen++;
+    g_req_seed = 0;
+    g_req_fkind = WORK_FILTER_NONE;
+    g_req_fid[0] = '\0';
+    g_works_req_gen++;
+    g_api_busy_works = 1;
+    pthread_cond_signal(&g_acv);
+    pthread_mutex_unlock(&g_amu);
+}
+
+static void api_post_works_ex(KikoeruTab tab, int page, int seed, WorkFilterKind fkind, const char *fid) {
+    cover_clear_queue();
+    pthread_mutex_lock(&g_amu);
+    g_pend_works = 1;
+    g_req_tab = tab;
+    g_req_page = page;
+    g_req_seed = seed;
+    g_req_fkind = fkind;
+    snprintf(g_req_fid, sizeof(g_req_fid), "%s", fid ? fid : "");
+    g_works_req_gen++;
     g_api_busy_works = 1;
     pthread_cond_signal(&g_acv);
     pthread_mutex_unlock(&g_amu);
 }
 
 static void api_post_works(KikoeruTab tab, int page) {
-    pthread_mutex_lock(&g_amu);
-    g_req_kind = API_TASK_WORKS;
-    g_req_tab = tab;
-    g_req_page = page;
-    g_req_gen++;
-    g_api_busy_works = 1;
-    pthread_cond_signal(&g_acv);
-    pthread_mutex_unlock(&g_amu);
+    api_post_works_ex(tab, page, 0, WORK_FILTER_NONE, NULL);
 }
 
 static void api_post_tracks(int work_id) {
     pthread_mutex_lock(&g_amu);
-    g_req_kind = API_TASK_TRACKS;
-    g_req_work_id = work_id;
-    g_req_gen++;
+    g_pend_tracks = 1;
+    g_req_tracks_wid = work_id;
+    g_tracks_req_gen++;
     g_api_busy_tracks = 1;
     pthread_cond_signal(&g_acv);
     pthread_mutex_unlock(&g_amu);
@@ -395,10 +535,20 @@ static void api_post_tracks(int work_id) {
 
 static void api_post_lrc(int work_id, int track_idx) {
     pthread_mutex_lock(&g_amu);
-    g_req_kind = API_TASK_LRC;
-    g_req_work_id = work_id;
-    g_req_track_idx = track_idx;
+    g_pend_lrc = 1;
+    g_req_lrc_wid = work_id;
+    g_req_lrc_tidx = track_idx;
+    g_lrc_req_gen++;
     g_api_busy_lrc = 1;
+    pthread_cond_signal(&g_acv);
+    pthread_mutex_unlock(&g_amu);
+}
+
+static void api_post_history(const HistorySyncPayload *p) {
+    if (!p || p->work_id <= 0) return;
+    pthread_mutex_lock(&g_amu);
+    g_req_hist = *p;
+    g_pend_hist = 1;
     pthread_cond_signal(&g_acv);
     pthread_mutex_unlock(&g_amu);
 }
@@ -407,73 +557,145 @@ static void *api_thread_fn(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&g_amu);
-        while (g_req_kind == API_TASK_NONE && !g_api_quit) {
+        while (!g_pend_works && !g_pend_tracks && !g_pend_lrc && !g_pend_hist && !g_api_quit) {
             pthread_cond_wait(&g_acv, &g_amu);
         }
-        if (g_api_quit) {
+        if (g_api_quit && !g_pend_hist) {
             pthread_mutex_unlock(&g_amu);
             break;
         }
-        ApiTaskKind kind = g_req_kind;
-        KikoeruTab tab = g_req_tab;
-        int page = g_req_page;
-        int work_id = g_req_work_id;
-        int track_idx = g_req_track_idx;
-        g_req_kind = API_TASK_NONE;
-        pthread_mutex_unlock(&g_amu);
 
-        if (kind == API_TASK_LOGIN_WORKS) {
-            int lrc = kikoeru_login(&g_api_cli);
-            if (lrc == 0) {
+        if (g_pend_hist) {
+            HistorySyncPayload hp = g_req_hist;
+            g_pend_hist = 0;
+            pthread_mutex_unlock(&g_amu);
+
+            int hrc = kikoeru_update_history(&g_api_cli, &hp);
+            if (hrc != 0 && g_api_cli.last_http_status == 401 && kikoeru_login(&g_api_cli) == 0) {
                 pthread_mutex_lock(&g_cmu);
                 snprintf(g_cover_cli.token, sizeof(g_cover_cli.token), "%s", g_api_cli.token);
                 pthread_mutex_unlock(&g_cmu);
                 dl_set_token(g_api_cli.token);
+                kikoeru_update_history(&g_api_cli, &hp);
             }
-            WorkPage wp = {0};
-            int wrc = (lrc == 0) ? kikoeru_fetch_works(&g_api_cli, tab, page, &wp) : -1;
-            pthread_mutex_lock(&g_amu);
-            kikoeru_work_page_free(&g_res_works);
-            g_res_works = wp;
-            g_res_tab = tab;
-            g_works_rc = wrc;
-            snprintf(g_res_works_err, sizeof(g_res_works_err), "%s", g_api_cli.last_error);
-            g_works_ready = 1;
-            g_api_busy_works = 0;
+            continue;
+        }
+
+        if (g_pend_works) {
+            int mode = g_pend_works;
+            KikoeruTab tab = g_req_tab;
+            int page = g_req_page;
+            int seed = g_req_seed;
+            WorkFilterKind fkind = g_req_fkind;
+            char fid[96];
+            snprintf(fid, sizeof(fid), "%s", g_req_fid);
+            int gen = g_works_req_gen;
+            g_pend_works = 0;
             pthread_mutex_unlock(&g_amu);
-        } else if (kind == API_TASK_WORKS) {
+
             WorkPage wp = {0};
-            int wrc = kikoeru_fetch_works(&g_api_cli, tab, page, &wp);
+            int wrc = -1;
+            if (mode == 2) {
+                int lrc = kikoeru_login(&g_api_cli);
+                if (lrc == 0) {
+                    pthread_mutex_lock(&g_cmu);
+                    snprintf(g_cover_cli.token, sizeof(g_cover_cli.token), "%s", g_api_cli.token);
+                    pthread_mutex_unlock(&g_cmu);
+                    dl_set_token(g_api_cli.token);
+                    wrc = kikoeru_fetch_works_seed(&g_api_cli, tab, page, seed, &wp);
+                }
+            } else {
+                wrc = (fkind != WORK_FILTER_NONE)
+                      ? kikoeru_fetch_works_filtered(&g_api_cli, fkind, fid, page, &wp)
+                      : kikoeru_fetch_works_seed(&g_api_cli, tab, page, seed, &wp);
+                if (wrc != 0 && g_api_cli.last_http_status == 401 && kikoeru_login(&g_api_cli) == 0) {
+                    pthread_mutex_lock(&g_cmu);
+                    snprintf(g_cover_cli.token, sizeof(g_cover_cli.token), "%s", g_api_cli.token);
+                    pthread_mutex_unlock(&g_cmu);
+                    dl_set_token(g_api_cli.token);
+                    kikoeru_work_page_free(&wp);
+                    wrc = (fkind != WORK_FILTER_NONE)
+                          ? kikoeru_fetch_works_filtered(&g_api_cli, fkind, fid, page, &wp)
+                          : kikoeru_fetch_works_seed(&g_api_cli, tab, page, seed, &wp);
+                }
+            }
+
             pthread_mutex_lock(&g_amu);
-            kikoeru_work_page_free(&g_res_works);
-            g_res_works = wp;
-            g_res_tab = tab;
-            g_works_rc = wrc;
-            snprintf(g_res_works_err, sizeof(g_res_works_err), "%s", g_api_cli.last_error);
-            g_works_ready = 1;
-            g_api_busy_works = 0;
+            if (gen == g_works_req_gen) {
+                kikoeru_work_page_free(&g_res_works);
+                g_res_works = wp;
+                g_res_tab = tab;
+                g_works_rc = wrc;
+                g_works_res_gen = gen;
+                snprintf(g_res_works_err, sizeof(g_res_works_err), "%s", g_api_cli.last_error);
+                g_works_ready = 1;
+                g_api_busy_works = 0;
+            } else {
+                kikoeru_work_page_free(&wp);
+            }
             pthread_mutex_unlock(&g_amu);
-        } else if (kind == API_TASK_TRACKS) {
+        } else if (g_pend_tracks) {
+            int work_id = g_req_tracks_wid;
+            int gen = g_tracks_req_gen;
+            g_pend_tracks = 0;
+            pthread_mutex_unlock(&g_amu);
+
             TrackTree tt = {0};
             int trc = kikoeru_fetch_tracks(&g_api_cli, work_id, &tt);
+            if (trc != 0 && g_api_cli.last_http_status == 401 && kikoeru_login(&g_api_cli) == 0) {
+                pthread_mutex_lock(&g_cmu);
+                snprintf(g_cover_cli.token, sizeof(g_cover_cli.token), "%s", g_api_cli.token);
+                pthread_mutex_unlock(&g_cmu);
+                dl_set_token(g_api_cli.token);
+                kikoeru_track_tree_free(&tt);
+                trc = kikoeru_fetch_tracks(&g_api_cli, work_id, &tt);
+            }
+
             pthread_mutex_lock(&g_amu);
-            kikoeru_track_tree_free(&g_res_tracks);
-            g_res_tracks = tt;
-            g_tracks_rc = trc;
-            snprintf(g_res_tracks_err, sizeof(g_res_tracks_err), "%s", g_api_cli.last_error);
-            g_tracks_ready = 1;
-            g_api_busy_tracks = 0;
+            if (gen == g_tracks_req_gen) {
+                kikoeru_track_tree_free(&g_res_tracks);
+                g_res_tracks = tt;
+                g_tracks_rc = trc;
+                g_tracks_res_gen = gen;
+                snprintf(g_res_tracks_err, sizeof(g_res_tracks_err), "%s", g_api_cli.last_error);
+                g_tracks_ready = 1;
+                g_api_busy_tracks = 0;
+            } else {
+                kikoeru_track_tree_free(&tt);
+            }
             pthread_mutex_unlock(&g_amu);
-        } else if (kind == API_TASK_LRC) {
+        } else if (g_pend_lrc) {
+            int work_id = g_req_lrc_wid;
+            int track_idx = g_req_lrc_tidx;
+            int gen = g_lrc_req_gen;
+            g_pend_lrc = 0;
+            pthread_mutex_unlock(&g_amu);
+
             LyricList ll = {0};
-            kikoeru_fetch_lrc(&g_api_cli, work_id, track_idx, &ll);
+            int lrc_rc = kikoeru_fetch_lrc(&g_api_cli, work_id, track_idx, &ll);
+            if (lrc_rc != 0 && g_api_cli.last_http_status == 401 && kikoeru_login(&g_api_cli) == 0) {
+                pthread_mutex_lock(&g_cmu);
+                snprintf(g_cover_cli.token, sizeof(g_cover_cli.token), "%s", g_api_cli.token);
+                pthread_mutex_unlock(&g_cmu);
+                dl_set_token(g_api_cli.token);
+                kikoeru_lyric_list_free(&ll);
+                kikoeru_fetch_lrc(&g_api_cli, work_id, track_idx, &ll);
+            }
+
             pthread_mutex_lock(&g_amu);
-            kikoeru_lyric_list_free(&g_res_lrc);
-            g_res_lrc = ll;
-            g_lrc_work_id = work_id;
-            g_lrc_track_idx = track_idx;
-            g_lrc_ready = 1;
-            g_api_busy_lrc = 0;
+            if (gen == g_lrc_req_gen) {
+                kikoeru_lyric_list_free(&g_res_lrc);
+                g_res_lrc = ll;
+                g_lrc_work_id = work_id;
+                g_lrc_track_idx = track_idx;
+                g_lrc_res_gen = gen;
+                g_lrc_ready = 1;
+                g_api_busy_lrc = 0;
+            } else {
+                kikoeru_lyric_list_free(&ll);
+            }
+            pthread_mutex_unlock(&g_amu);
+        } else {
             pthread_mutex_unlock(&g_amu);
         }
     }
@@ -488,12 +710,18 @@ static int        g_logged_in = 0;
 static int        g_startup_first_fetch = 1;
 
 /* Works view */
-static UiTab      g_tab = UI_TAB_LATEST;
-static int        g_page = 1;
-static WorkPage   g_works = {0};
-static int        g_works_sel = 0;
-static int        g_works_scroll = 0;
-static char       g_works_err[256] = "";
+static UiTab          g_tab = UI_TAB_LATEST;
+static int            g_page = 1;
+static int            g_random_seed = 0;
+static WorkFilterKind g_filter_kind = WORK_FILTER_NONE;
+static char           g_filter_id[96] = "";
+static char           g_filter_label[128] = "";
+static int            g_jump_page = 1;
+static WorkPage       g_works = {0};
+static int            g_works_sel = 0;
+static int            g_works_scroll = 0;
+static int            g_works_nav_tail = 0;
+static char           g_works_err[256] = "";
 
 /* Local works manager */
 #define LOCAL_WORKS_MAX 512
@@ -501,8 +729,50 @@ static DlWorkEntry g_local_works[LOCAL_WORKS_MAX];
 static int         g_local_count = 0;
 static int         g_local_sel = 0;
 static int         g_local_scroll = 0;
+static int         g_local_sort = 0; /* 0=recent, 1=size desc, 2=RJ id desc */
 static DlStats     g_dl_stats = {0};
 static uint32_t    g_last_dl_gen = 0;
+
+static int next_random_seed(void) {
+    int s = (rand() % 999999) + 1;
+    if (s == g_random_seed) s = (s % 999999) + 1;
+    g_random_seed = s;
+    return s;
+}
+
+static void post_current_works(void) {
+    if (g_offline_mode) {
+        snprintf(g_works_err, sizeof(g_works_err), "当前处于离线模式（可在功能菜单关闭恢复联网）");
+        g_ui_dirty = 1;
+        return;
+    }
+    if (g_filter_kind != WORK_FILTER_NONE) {
+        api_post_works_ex((KikoeruTab)g_tab, g_page, 0, g_filter_kind, g_filter_id);
+    } else {
+        int seed = (g_tab == UI_TAB_RANDOM) ? (g_random_seed > 0 ? g_random_seed : next_random_seed()) : 0;
+        api_post_works_ex((KikoeruTab)g_tab, g_page, seed, WORK_FILTER_NONE, NULL);
+    }
+}
+
+static const char *local_sort_label(int mode) {
+    if (mode == 1) return "占用空间";
+    if (mode == 2) return "RJ 编号";
+    return "最近下载";
+}
+
+static int cmp_local_size(const void *a, const void *b) {
+    const DlWorkEntry *ea = (const DlWorkEntry *)a;
+    const DlWorkEntry *eb = (const DlWorkEntry *)b;
+    if (eb->total_bytes > ea->total_bytes) return 1;
+    if (eb->total_bytes < ea->total_bytes) return -1;
+    return (eb->work.id > ea->work.id) - (eb->work.id < ea->work.id);
+}
+
+static int cmp_local_id(const void *a, const void *b) {
+    const DlWorkEntry *ea = (const DlWorkEntry *)a;
+    const DlWorkEntry *eb = (const DlWorkEntry *)b;
+    return (eb->work.id > ea->work.id) - (eb->work.id < ea->work.id);
+}
 
 /* Download queue view */
 #define DL_QUEUE_MAX 64
@@ -513,12 +783,18 @@ static int         g_dl_sel = 0;
 static int         g_dl_scroll = 0;
 
 /* Tracks view */
-static int        g_tracks_local_mode = 0;
-static WorkItem   g_browse_work = {0};
-static TrackTree  g_tree = {0};
-static int        g_parent_stack[16];
-static int        g_stack_depth = 0;
-static int        g_cur_parent = -1;
+typedef struct {
+    int parent_idx;
+    int sel;
+    int scroll;
+} DirStackFrame;
+
+static int           g_tracks_local_mode = 0;
+static WorkItem      g_browse_work = {0};
+static TrackTree     g_tree = {0};
+static DirStackFrame g_parent_stack[16];
+static int           g_stack_depth = 0;
+static int           g_cur_parent = -1;
 static int        g_disp_nodes[512];
 static int        g_disp_count = 0;
 static int        g_track_sel = 0;
@@ -538,8 +814,355 @@ static int        g_last_snap_tidx = -1;
 /* Smooth LED accent */
 static float      g_led_rgb[3] = { 100.0f, 210.0f, 150.0f };
 
+/* ---------------- Resume Persistence (U2) ---------------- */
+#define RESUME_MAX 48
+typedef struct {
+    int     work_id;
+    int     track_index;
+    double  position_sec;
+    int64_t updated_at;
+    int     is_local;
+    char    title[256];
+} ResumeEntry;
+
+static ResumeEntry g_resumes[RESUME_MAX];
+static int         g_resume_count = 0;
+static Uint32      g_last_resume_save_ms = 0;
+static int         g_resume_prompt_active = 0;
+static double      g_resume_prompt_sec = 0.0;
+static Uint32      g_resume_prompt_until = 0;
+
+static void resume_load(void) {
+    g_resume_count = 0;
+    FILE *f = fopen("resume.json", "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 256 * 1024) { fclose(f); return; }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[nr] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root) return;
+    cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "records");
+    if (cJSON_IsArray(arr)) {
+        int n = cJSON_GetArraySize(arr);
+        for (int i = 0; i < n && g_resume_count < RESUME_MAX; i++) {
+            cJSON *it = cJSON_GetArrayItem(arr, i);
+            if (!cJSON_IsObject(it)) continue;
+            cJSON *wid = cJSON_GetObjectItemCaseSensitive(it, "work_id");
+            cJSON *tidx = cJSON_GetObjectItemCaseSensitive(it, "track_index");
+            cJSON *pos = cJSON_GetObjectItemCaseSensitive(it, "position_sec");
+            cJSON *upd = cJSON_GetObjectItemCaseSensitive(it, "updated_at");
+            cJSON *loc = cJSON_GetObjectItemCaseSensitive(it, "is_local");
+            cJSON *ttl = cJSON_GetObjectItemCaseSensitive(it, "title");
+            if (!cJSON_IsNumber(wid) || (int)wid->valuedouble <= 0) continue;
+            ResumeEntry *e = &g_resumes[g_resume_count++];
+            memset(e, 0, sizeof(*e));
+            e->work_id = (int)wid->valuedouble;
+            e->track_index = cJSON_IsNumber(tidx) ? (int)tidx->valuedouble : 0;
+            e->position_sec = cJSON_IsNumber(pos) ? pos->valuedouble : 0.0;
+            e->updated_at = cJSON_IsNumber(upd) ? (int64_t)upd->valuedouble : 0;
+            e->is_local = cJSON_IsNumber(loc) ? (int)loc->valuedouble : 0;
+            if (cJSON_IsString(ttl) && ttl->valuestring) {
+                snprintf(e->title, sizeof(e->title), "%s", ttl->valuestring);
+            }
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void resume_save(void) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < g_resume_count; i++) {
+        const ResumeEntry *e = &g_resumes[i];
+        cJSON *it = cJSON_CreateObject();
+        cJSON_AddNumberToObject(it, "work_id", e->work_id);
+        cJSON_AddNumberToObject(it, "track_index", e->track_index);
+        cJSON_AddNumberToObject(it, "position_sec", e->position_sec);
+        cJSON_AddNumberToObject(it, "updated_at", (double)e->updated_at);
+        cJSON_AddNumberToObject(it, "is_local", e->is_local);
+        cJSON_AddStringToObject(it, "title", e->title);
+        cJSON_AddItemToArray(arr, it);
+    }
+    cJSON_AddItemToObject(root, "records", arr);
+    char *s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!s) return;
+    FILE *f = fopen("resume.json.tmp", "wb");
+    if (f) {
+        size_t len = strlen(s);
+        if (fwrite(s, 1, len, f) == len && fflush(f) == 0 && fclose(f) == 0) {
+            rename("resume.json.tmp", "resume.json");
+        } else {
+            fclose(f);
+            unlink("resume.json.tmp");
+        }
+    }
+    free(s);
+}
+
+static const ResumeEntry *resume_find(int work_id) {
+    if (work_id <= 0) return NULL;
+    for (int i = 0; i < g_resume_count; i++) {
+        if (g_resumes[i].work_id == work_id) return &g_resumes[i];
+    }
+    return NULL;
+}
+
+static void resume_record(int work_id, int track_index, double pos_sec, double dur_sec,
+                          const char *title, int is_local, int save_now) {
+    if (work_id <= 0 || track_index < 0) return;
+    double save_pos = pos_sec;
+    if (dur_sec > 20.0 && pos_sec >= dur_sec - 12.0) save_pos = 0.0;
+    if (save_pos < 8.0) save_pos = 0.0;
+
+    int idx = -1;
+    for (int i = 0; i < g_resume_count; i++) {
+        if (g_resumes[i].work_id == work_id) { idx = i; break; }
+    }
+    ResumeEntry e;
+    memset(&e, 0, sizeof(e));
+    e.work_id = work_id;
+    e.track_index = track_index;
+    e.position_sec = save_pos;
+    e.updated_at = (int64_t)time(NULL);
+    e.is_local = is_local;
+    snprintf(e.title, sizeof(e.title), "%s", title ? title : "");
+
+    if (idx >= 0) {
+        if (idx > 0) memmove(&g_resumes[1], &g_resumes[0], (size_t)idx * sizeof(ResumeEntry));
+        g_resumes[0] = e;
+    } else {
+        int move_n = g_resume_count < RESUME_MAX ? g_resume_count : (RESUME_MAX - 1);
+        if (move_n > 0) memmove(&g_resumes[1], &g_resumes[0], (size_t)move_n * sizeof(ResumeEntry));
+        g_resumes[0] = e;
+        if (g_resume_count < RESUME_MAX) g_resume_count++;
+    }
+    if (save_now) resume_save();
+}
+
+static void annotate_tree_resume_marks(TrackTree *tree) {
+    if (!tree || !tree->nodes || tree->count <= 0) return;
+    for (int i = 0; i < tree->count; i++) {
+        tree->nodes[i].is_resume = 0;
+    }
+    const ResumeEntry *re = resume_find(tree->work_id);
+    if (!re || re->position_sec < 8.0) return;
+    for (int i = 0; i < tree->count; i++) {
+        if (tree->nodes[i].type == NODE_AUDIO && tree->nodes[i].track_index == re->track_index) {
+            tree->nodes[i].is_resume = 1;
+            int p = tree->nodes[i].parent_idx;
+            int guard = 0;
+            while (p >= 0 && p < tree->count && guard++ < 64) {
+                tree->nodes[p].is_resume = 1;
+                p = tree->nodes[p].parent_idx;
+            }
+            break;
+        }
+    }
+}
+
+static void sync_history_current(const EngineSnap *sn) {
+    if (g_offline_mode || !g_logged_in || !sn || !sn->valid || sn->work_id <= 0) return;
+    HistorySyncPayload hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.work_id = sn->work_id;
+    hp.track_index = sn->api_track_index;
+    hp.queue_index = sn->track_idx;
+    hp.play_time = sn->elapsed;
+    hp.total_time = sn->dur;
+    snprintf(hp.work_title, sizeof(hp.work_title), "%.255s", g_now_work.title);
+    if (g_queue && sn->track_idx >= 0 && sn->track_idx < g_queue_n) {
+        snprintf(hp.file_name, sizeof(hp.file_name), "%.255s", g_queue[sn->track_idx].title);
+    }
+    api_post_history(&hp);
+}
+
+static void resume_capture_current(int save_now) {
+    if (g_resume_prompt_active && SDL_GetTicks() < g_resume_prompt_until) return;
+    EngineSnap sn;
+    engine_snapshot(&sn);
+    if (!sn.valid || sn.work_id <= 0) return;
+    int is_loc = 0;
+    if (g_queue && sn.track_idx >= 0 && sn.track_idx < g_queue_n) {
+        const char *u = g_queue[sn.track_idx].stream_url;
+        is_loc = (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0);
+    }
+    resume_record(sn.work_id, sn.api_track_index, sn.elapsed, sn.dur,
+                  g_now_work.title, is_loc, save_now);
+    if (g_tree.count > 0 && g_tree.work_id == sn.work_id) {
+        annotate_tree_resume_marks(&g_tree);
+    }
+    if (save_now) {
+        sync_history_current(&sn);
+    }
+}
+
+/* ---------------- Sleep Timer (U1) ---------------- */
+typedef enum {
+    SLEEP_OFF = 0,
+    SLEEP_15M,
+    SLEEP_30M,
+    SLEEP_45M,
+    SLEEP_60M,
+    SLEEP_END_TRACK,
+    SLEEP_END_QUEUE,
+    SLEEP_COUNT
+} SleepMode;
+
+static SleepMode g_sleep_mode = SLEEP_OFF;
+static Uint32    g_sleep_deadline_ms = 0;
+static int       g_sleep_start_tidx = -1;
+
+static const char *sleep_mode_label(SleepMode m) {
+    switch (m) {
+    case SLEEP_15M:       return "15 分钟";
+    case SLEEP_30M:       return "30 分钟";
+    case SLEEP_45M:       return "45 分钟";
+    case SLEEP_60M:       return "60 分钟";
+    case SLEEP_END_TRACK: return "播完本轨";
+    case SLEEP_END_QUEUE: return "播完本作";
+    default:              return "关闭";
+    }
+}
+
+static void format_sleep_status(char *buf, size_t sz, Uint32 now) {
+    if (g_sleep_mode == SLEEP_OFF) {
+        snprintf(buf, sz, "关闭");
+    } else if (g_sleep_mode == SLEEP_END_TRACK) {
+        snprintf(buf, sz, "播完本轨");
+    } else if (g_sleep_mode == SLEEP_END_QUEUE) {
+        snprintf(buf, sz, "播完本作");
+    } else {
+        int rem_s = (g_sleep_deadline_ms > now) ? (int)((g_sleep_deadline_ms - now + 999u) / 1000u) : 0;
+        snprintf(buf, sz, "%02d:%02d", rem_s / 60, rem_s % 60);
+    }
+}
+
+static void step_sleep_mode(int delta) {
+    int next = ((int)g_sleep_mode + delta + SLEEP_COUNT) % SLEEP_COUNT;
+    g_sleep_mode = (SleepMode)next;
+    engine_set_gain(1.0f);
+    Uint32 now = SDL_GetTicks();
+    if (g_sleep_mode == SLEEP_15M)      g_sleep_deadline_ms = now + 15u * 60u * 1000u;
+    else if (g_sleep_mode == SLEEP_30M) g_sleep_deadline_ms = now + 30u * 60u * 1000u;
+    else if (g_sleep_mode == SLEEP_45M) g_sleep_deadline_ms = now + 45u * 60u * 1000u;
+    else if (g_sleep_mode == SLEEP_60M) g_sleep_deadline_ms = now + 60u * 60u * 1000u;
+    else g_sleep_deadline_ms = 0;
+
+    EngineSnap sn;
+    engine_snapshot(&sn);
+    g_sleep_start_tidx = sn.valid ? sn.track_idx : -1;
+
+    char msg[64];
+    snprintf(msg, sizeof(msg), "睡眠定时: %s", sleep_mode_label(g_sleep_mode));
+    show_toast(msg);
+}
+
+static const char *sleep_action_label(SleepAction a) {
+    return (a == SLEEP_ACT_POWEROFF) ? "保存并关机" : "暂停播放";
+}
+
+static void step_sleep_action(int delta) {
+    int next = ((int)g_sleep_action + delta + SLEEP_ACT_COUNT) % SLEEP_ACT_COUNT;
+    g_sleep_action = (SleepAction)next;
+    settings_save();
+    char msg[64];
+    snprintf(msg, sizeof(msg), "到时操作: %s", sleep_action_label(g_sleep_action));
+    show_toast(msg);
+}
+
+static void trigger_sleep_done(const char *pause_msg) {
+    engine_set_pause(1);
+    engine_set_gain(1.0f);
+    g_sleep_mode = SLEEP_OFF;
+    g_sleep_deadline_ms = 0;
+    resume_capture_current(1);
+    if (g_sleep_action == SLEEP_ACT_POWEROFF) {
+        g_want_poweroff = 1;
+        g_want_quit = 1;
+        show_toast("睡眠定时已到，正在保存并关机...");
+    } else {
+        show_toast(pause_msg);
+    }
+    g_ui_dirty = 1;
+}
+
+static void sleep_timer_tick(const EngineSnap *sn, Uint32 now) {
+    if (g_sleep_mode == SLEEP_OFF) return;
+
+    if (g_sleep_mode >= SLEEP_15M && g_sleep_mode <= SLEEP_60M) {
+        if (now >= g_sleep_deadline_ms) {
+            trigger_sleep_done("睡眠定时已到，已自动暂停");
+        } else {
+            Uint32 rem = g_sleep_deadline_ms - now;
+            if (rem <= 15000u) {
+                engine_set_gain((float)rem / 15000.0f);
+            } else {
+                engine_set_gain(1.0f);
+            }
+        }
+    } else if (g_sleep_mode == SLEEP_END_TRACK) {
+        if (sn->valid && ((g_sleep_start_tidx >= 0 && sn->track_idx != g_sleep_start_tidx) || sn->ended)) {
+            trigger_sleep_done("本轨已播完，已自动暂停");
+        }
+    } else if (g_sleep_mode == SLEEP_END_QUEUE) {
+        if (sn->valid && sn->ended) {
+            trigger_sleep_done("队列已播完，已自动暂停");
+        }
+    }
+}
+
+/* ---------------- Seek Debounce (P6) & Now-Playing Extras (U4/V3) ---------------- */
+static int    g_seek_pending = 0;
+static double g_seek_target = 0.0;
+static double g_seek_delta_acc = 0.0;
+static Uint32 g_seek_commit_ms = 0;
+static int    g_lrc_offset_ms = 0;
+static Uint32 g_dim_last_a_ms = 0;
+static Uint32 g_track_sel_ms = 0;
+static int    g_marquee_active = 0;
+
+/* Queue quick-picker overlay (U4) */
+static int g_qpick_open = 0;
+static int g_qpick_sel = 0;
+static int g_qpick_scroll = 0;
+
+static const char *repeat_mode_label(RepeatMode m) {
+    switch (m) {
+    case REPEAT_ONE: return "单曲循环";
+    case REPEAT_ALL: return "列表循环";
+    default:         return "顺序播放";
+    }
+}
+
+static void queue_seek_delta(double delta) {
+    EngineSnap sn;
+    engine_snapshot(&sn);
+    if (!sn.valid) return;
+    if (!g_seek_pending) {
+        g_seek_target = sn.elapsed;
+        g_seek_delta_acc = 0.0;
+        g_seek_pending = 1;
+    }
+    g_seek_target += delta;
+    g_seek_delta_acc += delta;
+    if (g_seek_target < 0.0) g_seek_target = 0.0;
+    if (sn.dur > 1.0 && g_seek_target > sn.dur - 1.0) g_seek_target = sn.dur - 1.0;
+    g_seek_commit_ms = SDL_GetTicks() + 300u;
+    g_ui_dirty = 1;
+}
+
 /* Simple menu modal */
-#define MENU_ITEMS 6
+#define MENU_ITEMS 10
 static int g_menu_open = 0;
 static int g_menu_sel = 0;
 
@@ -562,10 +1185,20 @@ typedef enum {
     ACT_CONFIRM_DEL_WORK,
     ACT_CONFIRM_DEL_FOLDER,
     ACT_CONFIRM_DEL_TRACK,
-    ACT_CONFIRM_CANCEL_JOB
+    ACT_CONFIRM_CANCEL_JOB,
+    ACT_NOW_REPEAT,
+    ACT_NOW_SLEEP,
+    ACT_NOW_SLEEP_ACT,
+    ACT_NOW_LRC_OFF,
+    ACT_NOW_QUEUE_PICK,
+    ACT_FILTER_CIRCLE,
+    ACT_FILTER_VA,
+    ACT_JUMP_PAGE,
+    ACT_LOCAL_SORT,
+    ACT_REFRESH_RANDOM
 } ModalAction;
 
-#define MODAL_MAX_ITEMS 6
+#define MODAL_MAX_ITEMS 8
 static int         g_modal_open = 0;
 static char        g_modal_title[96];
 static char        g_modal_sub[256];
@@ -622,6 +1255,10 @@ static void refresh_local_cache(void) {
                    ? g_dl_jobs[g_dl_sel].job_id : 0;
 
     g_local_count = dl_list_works(g_local_works, LOCAL_WORKS_MAX);
+    if (g_local_count > 1) {
+        if (g_local_sort == 1) qsort(g_local_works, (size_t)g_local_count, sizeof(DlWorkEntry), cmp_local_size);
+        else if (g_local_sort == 2) qsort(g_local_works, (size_t)g_local_count, sizeof(DlWorkEntry), cmp_local_id);
+    }
     dl_get_stats(&g_dl_stats);
     g_dl_job_n = dl_get_jobs(g_dl_jobs, DL_QUEUE_MAX);
 
@@ -684,17 +1321,33 @@ static void start_playing_from_current_folder(int selected_node_idx) {
         qi++;
     }
 
+    resume_capture_current(1);
+
     free(g_queue);
     g_queue = q;
     g_queue_n = count;
     g_now_work = g_browse_work;
     g_last_snap_wid = 0;
     g_last_snap_tidx = -1;
+    g_seek_pending = 0;
+    g_lrc_offset_ms = 0;
     kikoeru_lyric_list_free(&g_now_lrc);
     g_now_lrc_wid = 0;
     g_now_lrc_tidx = -1;
 
+    g_resume_prompt_active = 0;
+    const ResumeEntry *re = resume_find(g_tree.work_id);
+    if (re && re->track_index == q[start_pos].api_track_index && re->position_sec >= 8.0) {
+        if (q[start_pos].duration <= 0.0 || re->position_sec < q[start_pos].duration - 12.0) {
+            g_resume_prompt_active = 1;
+            g_resume_prompt_sec = re->position_sec;
+            g_resume_prompt_until = SDL_GetTicks() + 8000u;
+        }
+    }
+
+    /* Always start from 0:00 by default; user presses A to confirm jumping to saved position */
     engine_start_queue(g_queue, g_queue_n, start_pos, 0.0);
+    if (g_sleep_mode == SLEEP_END_TRACK) g_sleep_start_tidx = start_pos;
     cover_enqueue(g_now_work.id, 1);
     g_scr = SCR_NOW;
 }
@@ -713,6 +1366,7 @@ static int open_local_work_by_id(const WorkItem *w) {
     g_tracks_err[0] = '\0';
     kikoeru_track_tree_free(&g_tree);
     g_tree = tt;
+    annotate_tree_resume_marks(&g_tree);
     g_stack_depth = 0;
     g_cur_parent = -1;
     rebuild_track_display();
@@ -758,46 +1412,62 @@ static void modal_add(const char *label, ModalAction act, int danger) {
 }
 
 static void open_online_work_modal(const WorkItem *w) {
-    char sub[256];
-    snprintf(sub, sizeof(sub), "RJ%d  ·  %s", w->id, w->title);
+    char sub[256], lbl[128];
+    snprintf(sub, sizeof(sub), "RJ%d  ·  %.180s", w->id, w->title);
     modal_begin("作品操作", sub, w, -1, 0);
+    if (g_tab == UI_TAB_RANDOM && g_filter_kind == WORK_FILTER_NONE) {
+        modal_add("换一批随机作品", ACT_REFRESH_RANDOM, 0);
+    }
     int dl_n = 0, tot_n = 0;
     if (dl_get_work_status(w->id, &dl_n, &tot_n) == 0 && dl_n > 0) {
-        char lbl[96];
         snprintf(lbl, sizeof(lbl), "下载/补全整部作品 (已下 %d/%d)", dl_n, tot_n > 0 ? tot_n : dl_n);
         modal_add(lbl, ACT_DL_WORK, 0);
     } else {
         modal_add("下载整部作品到本地", ACT_DL_WORK, 0);
     }
     modal_add("查看下载队列", ACT_OPEN_DL_QUEUE, 0);
-    modal_add("刷新当前列表", ACT_REFRESH_WORKS, 0);
+    if (w->circle_id > 0 && w->circle[0]) {
+        snprintf(lbl, sizeof(lbl), "同社团作品: %.64s", w->circle);
+        modal_add(lbl, ACT_FILTER_CIRCLE, 0);
+    }
+    if (w->first_va_id[0] && w->first_va_name[0]) {
+        snprintf(lbl, sizeof(lbl), "同声优作品: %.64s", w->first_va_name);
+        modal_add(lbl, ACT_FILTER_VA, 0);
+    }
+    int total_pages = g_works.page_size > 0 ? (g_works.total_count + g_works.page_size - 1) / g_works.page_size : 1;
+    if (total_pages > 1 && g_tab != UI_TAB_RANDOM) {
+        if (g_jump_page < 1 || g_jump_page > total_pages) g_jump_page = g_page;
+        snprintf(lbl, sizeof(lbl), "跳转页码: 第 %d / %d 页  (左右调节)", g_jump_page, total_pages);
+        modal_add(lbl, ACT_JUMP_PAGE, 0);
+    }
     modal_add("取消", ACT_CANCEL, 0);
 }
 
 static void open_local_work_modal(const DlWorkEntry *e) {
-    char sz[32], sub[256], del_lbl[96];
+    char sz[32], sub[256], del_lbl[96], sort_lbl[96];
     dl_fmt_bytes(e->total_bytes, sz, sizeof(sz));
     snprintf(sub, sizeof(sub), "RJ%d  ·  %d 轨  ·  %s", e->work.id, e->downloaded_tracks, sz);
     modal_begin("本地作品管理", sub, &e->work, -1, 0);
     modal_add("离线浏览 / 播放", ACT_OPEN_LOCAL_WORK, 0);
-    snprintf(del_lbl, sizeof(del_lbl), "删除整部作品 (释放 %s)", sz);
-    modal_add(del_lbl, ACT_ASK_DEL_WORK, 1);
+    snprintf(sort_lbl, sizeof(sort_lbl), "排序方式: %s  (左右切换)", local_sort_label(g_local_sort));
+    modal_add(sort_lbl, ACT_LOCAL_SORT, 0);
     modal_add("查看下载队列", ACT_OPEN_DL_QUEUE, 0);
     modal_add("重新扫描本地文件", ACT_RESCAN_LOCAL, 0);
+    snprintf(del_lbl, sizeof(del_lbl), "删除整部作品 (释放 %s)", sz);
+    modal_add(del_lbl, ACT_ASK_DEL_WORK, 1);
     modal_add("取消", ACT_CANCEL, 0);
 }
 
 static void open_online_track_modal(void) {
     if (g_track_sel < 0 || g_track_sel >= g_disp_count) return;
+    dl_annotate_tree_local_status(&g_tree);
     int ni = g_disp_nodes[g_track_sel];
     const TrackNode *nd = &g_tree.nodes[ni];
     int work_tot = 0, work_loc = 0;
     for (int i = 0; i < g_tree.count; i++) {
         if (g_tree.nodes[i].type == NODE_AUDIO) {
             work_tot++;
-            if (dl_get_local_track_path(g_tree.work_id, g_tree.nodes[i].track_index, NULL, 0) == 0) {
-                work_loc++;
-            }
+            if (g_tree.nodes[i].is_local) work_loc++;
         }
     }
 
@@ -807,14 +1477,15 @@ static void open_online_track_modal(void) {
 
     char lbl[128];
     if (nd->type == NODE_FOLDER) {
-        int ftot = 0, floc = 0;
-        dl_count_subtree_audio(&g_tree, ni, &ftot, &floc);
+        int ftot = nd->total_track_count;
+        int floc = nd->local_track_count;
         snprintf(lbl, sizeof(lbl), "下载所选文件夹 (%d轨, 已下%d)", ftot, floc);
         modal_add(lbl, ACT_DL_FOLDER, 0);
     } else {
+        modal_add("仅下载此音轨", ACT_DL_TRACK, 0);
         if (g_cur_parent >= 0 && g_cur_parent < g_tree.count) {
-            int ctot = 0, cloc = 0;
-            dl_count_subtree_audio(&g_tree, g_cur_parent, &ctot, &cloc);
+            int ctot = g_tree.nodes[g_cur_parent].total_track_count;
+            int cloc = g_tree.nodes[g_cur_parent].local_track_count;
             snprintf(lbl, sizeof(lbl), "下载当前文件夹 (%d轨, 已下%d)", ctot, cloc);
             modal_add(lbl, ACT_DL_CUR_FOLDER, 0);
         }
@@ -822,9 +1493,6 @@ static void open_online_track_modal(void) {
 
     snprintf(lbl, sizeof(lbl), "下载整部作品 (%d轨, 已下%d)", work_tot, work_loc);
     modal_add(lbl, ACT_DL_WORK, 0);
-    if (nd->type == NODE_AUDIO) {
-        modal_add("仅下载此音轨", ACT_DL_TRACK, 0);
-    }
     modal_add("查看下载队列", ACT_OPEN_DL_QUEUE, 0);
     modal_add("取消", ACT_CANCEL, 0);
 }
@@ -864,6 +1532,41 @@ static void open_confirm_modal(const char *title, const char *sub,
     modal_add(confirm_lbl, confirm_act, 1);
 }
 
+static void open_now_quick_modal(int keep_sel) {
+    EngineSnap sn;
+    engine_snapshot(&sn);
+    char sub[256], lbl[128], slp[32];
+    int prev_sel = keep_sel ? g_modal_sel : 0;
+    snprintf(sub, sizeof(sub), "RJ%d  ·  %.180s", g_now_work.id, g_now_work.title);
+    modal_begin("播放快捷控制", sub, &g_now_work, -1, 0);
+
+    /* Group 1: Playback & lyric controls (most frequent) */
+    if (g_queue && g_queue_n > 1) {
+        snprintf(lbl, sizeof(lbl), "队列选轨 (%d / %d)", sn.valid ? (sn.track_idx + 1) : 1, g_queue_n);
+        modal_add(lbl, ACT_NOW_QUEUE_PICK, 0);
+    }
+    snprintf(lbl, sizeof(lbl), "播放模式: %s  (左右切换)", repeat_mode_label(engine_get_repeat()));
+    modal_add(lbl, ACT_NOW_REPEAT, 0);
+
+    snprintf(lbl, sizeof(lbl), "字幕偏移: %+.1fs  (左右微调 / A归零)", (double)g_lrc_offset_ms / 1000.0);
+    modal_add(lbl, ACT_NOW_LRC_OFF, 0);
+
+    /* Group 2: Sleep timer & expiration action */
+    format_sleep_status(slp, sizeof(slp), SDL_GetTicks());
+    snprintf(lbl, sizeof(lbl), "睡眠定时: %s  (左右切换)", slp);
+    modal_add(lbl, ACT_NOW_SLEEP, 0);
+
+    snprintf(lbl, sizeof(lbl), "到时操作: %s  (左右切换)", sleep_action_label(g_sleep_action));
+    modal_add(lbl, ACT_NOW_SLEEP_ACT, 0);
+
+    /* Group 3: Offline download & close */
+    if (g_now_work.id > 0) {
+        modal_add("下载当前作品到本地", ACT_DL_WORK, 0);
+    }
+    modal_add("关闭", ACT_CANCEL, 0);
+    if (prev_sel >= 0 && prev_sel < g_modal_count) g_modal_sel = prev_sel;
+}
+
 static void handle_enqueue_result(int jid, const char *label) {
     char msg[160];
     if (jid > 0) {
@@ -882,6 +1585,7 @@ static void reload_local_tracks_after_delete(int work_id) {
     if (dl_load_local_tree(work_id, &tt) == 0 && tt.count > 0) {
         kikoeru_track_tree_free(&g_tree);
         g_tree = tt;
+        annotate_tree_resume_marks(&g_tree);
         g_stack_depth = 0;
         g_cur_parent = -1;
         rebuild_track_display();
@@ -1036,6 +1740,85 @@ static void execute_modal_action(ModalAction act) {
             refresh_local_cache();
         }
         break;
+    case ACT_NOW_REPEAT: {
+        RepeatMode next = (RepeatMode)(((int)engine_get_repeat() + 1) % REPEAT_COUNT);
+        engine_set_repeat(next);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "播放模式: %s", repeat_mode_label(next));
+        show_toast(msg);
+        open_now_quick_modal(1);
+        break;
+    }
+    case ACT_NOW_SLEEP:
+        step_sleep_mode(1);
+        open_now_quick_modal(1);
+        break;
+    case ACT_NOW_SLEEP_ACT:
+        step_sleep_action(1);
+        open_now_quick_modal(1);
+        break;
+    case ACT_NOW_LRC_OFF:
+        g_lrc_offset_ms = 0;
+        show_toast("字幕偏移已归零");
+        open_now_quick_modal(1);
+        break;
+    case ACT_NOW_QUEUE_PICK:
+        if (g_queue && g_queue_n > 0) {
+            EngineSnap sn;
+            engine_snapshot(&sn);
+            g_qpick_open = 1;
+            g_qpick_sel = (sn.valid && sn.track_idx >= 0 && sn.track_idx < g_queue_n) ? sn.track_idx : 0;
+            g_qpick_scroll = g_qpick_sel > 3 ? g_qpick_sel - 3 : 0;
+            if (g_qpick_scroll + 7 > g_queue_n) g_qpick_scroll = g_queue_n > 7 ? g_queue_n - 7 : 0;
+        }
+        break;
+    case ACT_FILTER_CIRCLE:
+        if (w.circle_id > 0) {
+            g_filter_kind = WORK_FILTER_CIRCLE;
+            snprintf(g_filter_id, sizeof(g_filter_id), "%d", w.circle_id);
+            snprintf(g_filter_label, sizeof(g_filter_label), "社团: %.96s", w.circle);
+            g_page = 1;
+            g_works_nav_tail = 0;
+            post_current_works();
+        }
+        break;
+    case ACT_FILTER_VA:
+        if (w.first_va_id[0]) {
+            g_filter_kind = WORK_FILTER_VA;
+            snprintf(g_filter_id, sizeof(g_filter_id), "%s", w.first_va_id);
+            snprintf(g_filter_label, sizeof(g_filter_label), "声优: %.96s", w.first_va_name);
+            g_page = 1;
+            g_works_nav_tail = 0;
+            post_current_works();
+        }
+        break;
+    case ACT_JUMP_PAGE:
+        if (g_jump_page >= 1) {
+            g_page = g_jump_page;
+            g_works_nav_tail = 0;
+            post_current_works();
+        }
+        break;
+    case ACT_LOCAL_SORT:
+        g_local_sort = (g_local_sort + 1) % 3;
+        refresh_local_cache();
+        {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "本地排序: %s", local_sort_label(g_local_sort));
+            show_toast(msg);
+        }
+        if (g_local_sel >= 0 && g_local_sel < g_local_count) {
+            open_local_work_modal(&g_local_works[g_local_sel]);
+            g_modal_sel = 1;
+        }
+        break;
+    case ACT_REFRESH_RANDOM:
+        g_page = 1;
+        g_works_nav_tail = 0;
+        next_random_seed();
+        post_current_works();
+        show_toast("正在换一批随机作品...");
+        break;
     }
 }
 
@@ -1047,20 +1830,105 @@ static void step_cpu_mode(int delta) {
     char msg[96];
     int mhz = platform_cpu_applied_mhz();
     if (mhz > 0) {
-        snprintf(msg, sizeof(msg), "CPU: %s (%dMHz)", platform_cpu_mode_label((CpuMode)next), mhz);
+        snprintf(msg, sizeof(msg), "亮屏 CPU: %s (%dMHz)", platform_cpu_mode_label((CpuMode)next), mhz);
     } else {
-        snprintf(msg, sizeof(msg), "CPU: %s", platform_cpu_mode_label((CpuMode)next));
+        snprintf(msg, sizeof(msg), "亮屏 CPU: %s", platform_cpu_mode_label((CpuMode)next));
     }
     show_toast(msg);
+}
+
+static void step_eco_mode(int delta) {
+    int next = ((int)platform_eco_get_mode() + delta + ECO_MODE_COUNT) % ECO_MODE_COUNT;
+    platform_eco_set_mode((EcoMode)next);
+    settings_save();
+    char msg[96];
+    snprintf(msg, sizeof(msg), "息屏省电: %s", platform_eco_mode_label((EcoMode)next));
+    show_toast(msg);
+}
+
+static void set_offline_mode(int on, const char *toast_msg) {
+    int want = (on != 0);
+    g_offline_mode = want;
+    if (want) {
+        g_net_fail_streak = 0;
+        g_filter_kind = WORK_FILTER_NONE;
+        g_filter_id[0] = '\0';
+        g_filter_label[0] = '\0';
+        g_tab = UI_TAB_LOCAL;
+        refresh_local_cache();
+        for (int i = 0; i < g_local_count && i < 6; i++) {
+            cover_enqueue(g_local_works[i].work.id, 0);
+        }
+        if (!g_dl_stats.has_active && g_dl_stats.queued_jobs == 0) {
+            platform_wifi_set_blocked(1);
+        }
+        show_toast(toast_msg ? toast_msg : "已开启离线模式（仅本地）");
+    } else {
+        g_net_fail_streak = 0;
+        platform_wifi_set_blocked(0);
+        cover_invalidate_failed();
+        g_works_err[0] = '\0';
+        if (g_tab == UI_TAB_LOCAL) {
+            g_tab = UI_TAB_LATEST;
+            g_page = 1;
+        }
+        show_toast(toast_msg ? toast_msg : "已关闭离线模式，正在重新连接...");
+        api_post_login_works((KikoeruTab)g_tab, g_page);
+    }
+    g_ui_dirty = 1;
 }
 
 static void handle_dir(int bt) {
     if (platform_is_dim_mode()) return;
 
+    if (g_qpick_open) {
+        if (g_queue_n > 0) {
+            if (bt == BT_UP) g_qpick_sel = (g_qpick_sel > 0) ? g_qpick_sel - 1 : g_queue_n - 1;
+            else if (bt == BT_DOWN) g_qpick_sel = (g_qpick_sel + 1 < g_queue_n) ? g_qpick_sel + 1 : 0;
+            if (g_qpick_sel < g_qpick_scroll) g_qpick_scroll = g_qpick_sel;
+            if (g_qpick_sel >= g_qpick_scroll + 7) g_qpick_scroll = g_qpick_sel - 6;
+            if (g_qpick_scroll < 0) g_qpick_scroll = 0;
+        }
+        return;
+    }
+
     if (g_modal_open) {
         if (g_modal_count > 0) {
             if (bt == BT_UP) g_modal_sel = (g_modal_sel + g_modal_count - 1) % g_modal_count;
             else if (bt == BT_DOWN) g_modal_sel = (g_modal_sel + 1) % g_modal_count;
+            else if (bt == BT_LEFT || bt == BT_RIGHT) {
+                int d = (bt == BT_RIGHT) ? 1 : -1;
+                ModalAction act = g_modal_actions[g_modal_sel];
+                if (act == ACT_NOW_REPEAT) {
+                    RepeatMode next = (RepeatMode)(((int)engine_get_repeat() + d + REPEAT_COUNT) % REPEAT_COUNT);
+                    engine_set_repeat(next);
+                    open_now_quick_modal(1);
+                } else if (act == ACT_NOW_SLEEP) {
+                    step_sleep_mode(d);
+                    open_now_quick_modal(1);
+                } else if (act == ACT_NOW_SLEEP_ACT) {
+                    step_sleep_action(d);
+                    open_now_quick_modal(1);
+                } else if (act == ACT_NOW_LRC_OFF) {
+                    g_lrc_offset_ms += d * 500;
+                    if (g_lrc_offset_ms < -15000) g_lrc_offset_ms = -15000;
+                    if (g_lrc_offset_ms > 15000) g_lrc_offset_ms = 15000;
+                    open_now_quick_modal(1);
+                } else if (act == ACT_JUMP_PAGE) {
+                    int total_pages = g_works.page_size > 0 ? (g_works.total_count + g_works.page_size - 1) / g_works.page_size : 1;
+                    if (total_pages < 1) total_pages = 1;
+                    g_jump_page += d;
+                    if (g_jump_page < 1) g_jump_page = total_pages;
+                    if (g_jump_page > total_pages) g_jump_page = 1;
+                    snprintf(g_modal_labels[g_modal_sel], sizeof(g_modal_labels[g_modal_sel]),
+                             "跳转页码: 第 %d / %d 页  (左右调节)", g_jump_page, total_pages);
+                } else if (act == ACT_LOCAL_SORT) {
+                    g_local_sort = (g_local_sort + d + 3) % 3;
+                    refresh_local_cache();
+                    snprintf(g_modal_labels[g_modal_sel], sizeof(g_modal_labels[g_modal_sel]),
+                             "排序方式: %s  (左右切换)", local_sort_label(g_local_sort));
+                }
+            }
         }
         return;
     }
@@ -1069,13 +1937,22 @@ static void handle_dir(int bt) {
         if (bt == BT_UP) g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS;
         else if (bt == BT_DOWN) g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS;
         else if (bt == BT_LEFT || bt == BT_RIGHT) {
-            if (g_menu_sel == 3) {
+            int d = (bt == BT_RIGHT) ? 1 : -1;
+            if (g_menu_sel == 0) {
+                step_sleep_mode(d);
+            } else if (g_menu_sel == 1) {
+                step_sleep_action(d);
+            } else if (g_menu_sel == 4) {
+                set_offline_mode(!g_offline_mode, NULL);
+            } else if (g_menu_sel == 6) {
+                step_eco_mode(d);
+            } else if (g_menu_sel == 7) {
+                step_cpu_mode(d);
+            } else if (g_menu_sel == 8) {
                 int next_led = !platform_led_get_override();
                 platform_led_set_override(next_led);
                 settings_save();
                 show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-            } else if (g_menu_sel == 4) {
-                step_cpu_mode(bt == BT_RIGHT ? 1 : -1);
             }
         }
         return;
@@ -1100,7 +1977,8 @@ static void handle_dir(int bt) {
                 ensure_works_visible();
             } else if (g_page > 1 && !g_api_busy_works) {
                 g_page--;
-                api_post_works((KikoeruTab)g_tab, g_page);
+                g_works_nav_tail = 1;
+                post_current_works();
             }
         } else if (bt == BT_DOWN) {
             if (g_works_sel + 1 < g_works.count) {
@@ -1108,16 +1986,19 @@ static void handle_dir(int bt) {
                 ensure_works_visible();
             } else if (g_works.page_size > 0 && g_page * g_works.page_size < g_works.total_count && !g_api_busy_works) {
                 g_page++;
-                api_post_works((KikoeruTab)g_tab, g_page);
+                g_works_nav_tail = 0;
+                post_current_works();
             }
         }
     } else if (g_scr == SCR_TRACKS) {
         if (g_disp_count == 0) return;
         if (bt == BT_UP) {
             g_track_sel = (g_track_sel > 0) ? g_track_sel - 1 : g_disp_count - 1;
+            g_track_sel_ms = SDL_GetTicks();
             ensure_tracks_visible();
         } else if (bt == BT_DOWN) {
             g_track_sel = (g_track_sel + 1 < g_disp_count) ? g_track_sel + 1 : 0;
+            g_track_sel_ms = SDL_GetTicks();
             ensure_tracks_visible();
         }
     } else if (g_scr == SCR_DL_QUEUE) {
@@ -1130,8 +2011,8 @@ static void handle_dir(int bt) {
             ensure_dl_visible();
         }
     } else if (g_scr == SCR_NOW) {
-        if (bt == BT_LEFT) engine_seek(-10.0);
-        else if (bt == BT_RIGHT) engine_seek(10.0);
+        if (bt == BT_LEFT) { g_resume_prompt_active = 0; queue_seek_delta(-10.0); }
+        else if (bt == BT_RIGHT) { g_resume_prompt_active = 0; queue_seek_delta(10.0); }
     }
 }
 
@@ -1144,7 +2025,36 @@ static void handle_press(int bt) {
     if (platform_is_screen_off()) return;
 
     if (platform_is_dim_mode()) {
-        if (bt == BT_START) platform_set_dim_mode(0);
+        if (bt == BT_START) {
+            g_dim_last_a_ms = 0;
+            platform_set_dim_mode(0);
+        } else if (bt == BT_A) {
+            Uint32 now = SDL_GetTicks();
+            if (g_dim_last_a_ms != 0 && (now - g_dim_last_a_ms) <= 450u) {
+                g_dim_last_a_ms = 0;
+                engine_toggle_pause();
+                resume_capture_current(1);
+                EngineSnap sn;
+                engine_snapshot(&sn);
+                show_toast(sn.paused ? "已暂停" : "继续播放");
+            } else {
+                g_dim_last_a_ms = now;
+                show_toast("再按一次 A 暂停/继续");
+            }
+        }
+        return;
+    }
+
+    if (g_qpick_open) {
+        if (bt == BT_B || bt == BT_X || bt == BT_MENU) {
+            g_qpick_open = 0;
+        } else if (bt == BT_A && g_queue && g_qpick_sel >= 0 && g_qpick_sel < g_queue_n) {
+            g_qpick_open = 0;
+            g_seek_pending = 0;
+            g_lrc_offset_ms = 0;
+            engine_jump_track(g_qpick_sel, 0.0);
+            if (g_sleep_mode == SLEEP_END_TRACK) g_sleep_start_tidx = g_qpick_sel;
+        }
         return;
     }
 
@@ -1168,21 +2078,15 @@ static void handle_press(int bt) {
             g_menu_open = 0;
         } else if (bt == BT_A) {
             if (g_menu_sel == 0) {
+                step_sleep_mode(1);
+            } else if (g_menu_sel == 1) {
+                step_sleep_action(1);
+            } else if (g_menu_sel == 2) {
                 g_menu_open = 0;
                 if (g_scr != SCR_DL_QUEUE) g_dl_prev_scr = g_scr;
                 g_scr = SCR_DL_QUEUE;
                 refresh_local_cache();
-            } else if (g_menu_sel == 1) {
-                g_menu_open = 0;
-                if (g_scr == SCR_NOW) {
-                    platform_set_dim_mode(0);
-                    g_scr = SCR_WORKS;
-                } else {
-                    KikoeruTab target = (g_tab < UI_TAB_LOCAL) ? (KikoeruTab)g_tab : TAB_LATEST;
-                    show_toast("重新连接服务器...");
-                    api_post_login_works(target, g_page);
-                }
-            } else if (g_menu_sel == 2) {
+            } else if (g_menu_sel == 3) {
                 g_menu_open = 0;
                 if (g_scr == SCR_TRACKS && !g_tracks_local_mode && g_browse_work.id > 0) {
                     api_post_tracks(g_browse_work.id);
@@ -1198,17 +2102,39 @@ static void handle_press(int bt) {
                     refresh_local_cache();
                     show_toast("已刷新下载队列");
                 } else {
-                    KikoeruTab target = (g_tab < UI_TAB_LOCAL) ? (KikoeruTab)g_tab : TAB_LATEST;
-                    api_post_works(target, g_page);
+                    if (g_tab == UI_TAB_RANDOM && g_filter_kind == WORK_FILTER_NONE) {
+                        g_page = 1;
+                        next_random_seed();
+                        show_toast("正在换一批随机作品...");
+                    }
+                    post_current_works();
                 }
-            } else if (g_menu_sel == 3) {
+            } else if (g_menu_sel == 4) {
+                set_offline_mode(!g_offline_mode, NULL);
+            } else if (g_menu_sel == 5) {
+                g_menu_open = 0;
+                if (g_scr == SCR_NOW) {
+                    platform_set_dim_mode(0);
+                    g_scr = SCR_WORKS;
+                } else {
+                    if (g_offline_mode) {
+                        set_offline_mode(0, "正在退出离线模式并重新登录...");
+                    } else {
+                        KikoeruTab target = (g_tab < UI_TAB_LOCAL) ? (KikoeruTab)g_tab : TAB_LATEST;
+                        show_toast("重新连接服务器...");
+                        api_post_login_works(target, g_page);
+                    }
+                }
+            } else if (g_menu_sel == 6) {
+                step_eco_mode(1);
+            } else if (g_menu_sel == 7) {
+                step_cpu_mode(1);
+            } else if (g_menu_sel == 8) {
                 int next_led = !platform_led_get_override();
                 platform_led_set_override(next_led);
                 settings_save();
                 show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-            } else if (g_menu_sel == 4) {
-                step_cpu_mode(1);
-            } else if (g_menu_sel == 5) {
+            } else if (g_menu_sel == 9) {
                 g_menu_open = 0;
                 g_want_quit = 1;
             }
@@ -1217,8 +2143,18 @@ static void handle_press(int bt) {
     }
 
     if (g_scr == SCR_WORKS) {
-        if (bt == BT_L1 || bt == BT_R1) {
+        if (bt == BT_B && g_tab < UI_TAB_LOCAL && g_filter_kind != WORK_FILTER_NONE) {
+            g_filter_kind = WORK_FILTER_NONE;
+            g_filter_id[0] = '\0';
+            g_filter_label[0] = '\0';
+            g_page = 1;
+            g_works_nav_tail = 0;
+            post_current_works();
+        } else if (bt == BT_L1 || bt == BT_R1) {
             int d = (bt == BT_R1) ? 1 : -1;
+            g_filter_kind = WORK_FILTER_NONE;
+            g_filter_id[0] = '\0';
+            g_filter_label[0] = '\0';
             g_tab = (UiTab)(((int)g_tab + d + UI_TAB_COUNT) % UI_TAB_COUNT);
             if (g_tab == UI_TAB_LOCAL) {
                 refresh_local_cache();
@@ -1227,23 +2163,35 @@ static void handle_press(int bt) {
                 }
             } else {
                 g_page = 1;
-                api_post_works((KikoeruTab)g_tab, g_page);
+                g_works_nav_tail = 0;
+                if (g_tab == UI_TAB_RANDOM) next_random_seed();
+                post_current_works();
             }
         } else if (bt == BT_L2 || bt == BT_R2) {
             if (g_tab == UI_TAB_LOCAL) {
                 g_dl_prev_scr = SCR_WORKS;
                 g_scr = SCR_DL_QUEUE;
                 refresh_local_cache();
+            } else if (g_tab == UI_TAB_RANDOM && g_filter_kind == WORK_FILTER_NONE) {
+                if (!g_api_busy_works) {
+                    g_page = 1;
+                    g_works_nav_tail = 0;
+                    next_random_seed();
+                    post_current_works();
+                    show_toast("正在换一批随机作品...");
+                }
             } else if (bt == BT_L2) {
                 if (g_page > 1 && !g_api_busy_works) {
                     g_page--;
-                    api_post_works((KikoeruTab)g_tab, g_page);
+                    g_works_nav_tail = 0;
+                    post_current_works();
                 }
             } else {
                 int total_pages = g_works.page_size > 0 ? (g_works.total_count + g_works.page_size - 1) / g_works.page_size : 1;
-                if ((g_tab == UI_TAB_RANDOM || g_page < total_pages) && !g_api_busy_works) {
-                    if (g_tab != UI_TAB_RANDOM) g_page++;
-                    api_post_works((KikoeruTab)g_tab, g_page);
+                if (g_page < total_pages && !g_api_busy_works) {
+                    g_page++;
+                    g_works_nav_tail = 0;
+                    post_current_works();
                 }
             }
         } else if (bt == BT_X) {
@@ -1257,9 +2205,10 @@ static void handle_press(int bt) {
                 }
             } else {
                 if (g_works_sel >= 0 && g_works_sel < g_works.count) {
+                    g_jump_page = g_page;
                     open_online_work_modal(&g_works.items[g_works_sel]);
                 } else {
-                    api_post_works((KikoeruTab)g_tab, g_page);
+                    post_current_works();
                     show_toast("正在刷新...");
                 }
             }
@@ -1298,8 +2247,12 @@ static void handle_press(int bt) {
     } else if (g_scr == SCR_TRACKS) {
         if (bt == BT_B) {
             if (g_stack_depth > 0) {
-                g_cur_parent = g_parent_stack[--g_stack_depth];
+                DirStackFrame fr = g_parent_stack[--g_stack_depth];
+                g_cur_parent = fr.parent_idx;
                 rebuild_track_display();
+                if (fr.sel >= 0 && fr.sel < g_disp_count) g_track_sel = fr.sel;
+                if (fr.scroll >= 0 && fr.scroll < g_disp_count) g_track_scroll = fr.scroll;
+                ensure_tracks_visible();
             } else {
                 g_scr = SCR_WORKS;
             }
@@ -1326,7 +2279,10 @@ static void handle_press(int bt) {
                 int ni = g_disp_nodes[g_track_sel];
                 if (g_tree.nodes[ni].type == NODE_FOLDER) {
                     if (g_stack_depth < 16) {
-                        g_parent_stack[g_stack_depth++] = g_cur_parent;
+                        g_parent_stack[g_stack_depth].parent_idx = g_cur_parent;
+                        g_parent_stack[g_stack_depth].sel = g_track_sel;
+                        g_parent_stack[g_stack_depth].scroll = g_track_scroll;
+                        g_stack_depth++;
                         g_cur_parent = ni;
                         rebuild_track_display();
                     }
@@ -1402,29 +2358,75 @@ static void handle_press(int bt) {
         }
     } else if (g_scr == SCR_NOW) {
         if (bt == BT_START) {
+            g_resume_prompt_active = 0;
             g_menu_open = 0;
+            g_dim_last_a_ms = 0;
             platform_set_dim_mode(!platform_is_dim_mode());
         } else if (bt == BT_A) {
-            engine_toggle_pause();
+            if (g_resume_prompt_active && SDL_GetTicks() < g_resume_prompt_until) {
+                double target = g_resume_prompt_sec;
+                g_resume_prompt_active = 0;
+                engine_seek_to(target);
+                EngineSnap sn2;
+                engine_snapshot(&sn2);
+                sync_history_current(&sn2);
+                char tbuf[24], msg[64];
+                fmt_time(target, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "已跳转至 %s 续播", tbuf);
+                show_toast(msg);
+            } else {
+                g_resume_prompt_active = 0;
+                engine_toggle_pause();
+                resume_capture_current(1);
+            }
+        } else if (bt == BT_X) {
+            g_resume_prompt_active = 0;
+            open_now_quick_modal(0);
         } else if (bt == BT_B) {
+            g_resume_prompt_active = 0;
             if (platform_is_dim_mode()) {
                 platform_set_dim_mode(0);
             } else {
+                resume_capture_current(1);
                 g_scr = (g_tree.count > 0) ? SCR_TRACKS : SCR_WORKS;
             }
         } else if (bt == BT_L1) {
+            g_resume_prompt_active = 0;
+            g_seek_pending = 0;
+            g_lrc_offset_ms = 0;
             engine_prev();
         } else if (bt == BT_R1) {
+            g_resume_prompt_active = 0;
+            g_seek_pending = 0;
+            g_lrc_offset_ms = 0;
             engine_next();
         } else if (bt == BT_L2) {
-            engine_seek(-60.0);
+            g_resume_prompt_active = 0;
+            queue_seek_delta(-60.0);
         } else if (bt == BT_R2) {
-            engine_seek(60.0);
+            g_resume_prompt_active = 0;
+            queue_seek_delta(60.0);
         }
     }
 }
 
 /* ---------------- Rendering Helpers ---------------- */
+static void draw_card_frame(int x, int y, int w, int h, int r, int sel,
+                            SDL_Color bg, SDL_Color border_col) {
+    if (sel) {
+        SDL_Color glow = { border_col.r, border_col.g, border_col.b, 34 };
+        ui_fill_round(x - 2, y - 2, w + 4, h + 4, r + 2, glow);
+    }
+    ui_fill_round(x, y, w, h, r, bg);
+    if (sel) {
+        ui_round_outline(x, y, w, h, r, 2, border_col);
+        int pill_h = h - 24;
+        if (pill_h >= 16) {
+            ui_fill_round(x + 3, y + 12, 4, pill_h, 2, border_col);
+        }
+    }
+}
+
 static int draw_badge(int x, int y, const char *txt, SDL_Color bg, SDL_Color fg) {
     int w = ui_text_width(F_XS, txt) + 18;
     if (w < 54) w = 54;
@@ -1433,7 +2435,62 @@ static int draw_badge(int x, int y, const char *txt, SDL_Color bg, SDL_Color fg)
     return w;
 }
 
+static void draw_wifi_icon(int x, int y, int up) {
+    SDL_Color col = up ? COL_ACCENT : COL_DIM;
+    /* 3 ascending signal bars */
+    ui_fill_round(x,      y + 10, 4, 6,  1, col);
+    ui_fill_round(x + 6,  y + 6,  4, 10, 1, up ? col : (SDL_Color){ 64, 70, 86, 255 });
+    ui_fill_round(x + 12, y + 2,  4, 14, 1, up ? col : (SDL_Color){ 64, 70, 86, 255 });
+}
+
+static void draw_battery_icon(int x, int y, int pct, int charging) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    SDL_Color border = charging ? COL_ACCENT : (pct <= 15 ? COL_ERR : COL_GRAY);
+    SDL_Color fill   = charging ? COL_ACCENT : (pct <= 15 ? COL_ERR : (pct <= 30 ? (SDL_Color){ 240, 190, 80, 255 } : COL_ACCENT));
+    ui_round_outline(x, y + 2, 26, 14, 3, 1, border);
+    ui_fill(x + 26, y + 6, 2, 6, border);
+    int fw = (20 * pct + 50) / 100;
+    if (fw < 2 && pct > 0) fw = 2;
+    if (fw > 20) fw = 20;
+    if (fw > 0) ui_fill_round(x + 3, y + 5, fw, 8, 1, fill);
+}
+
 static void draw_status_right(const PlatformStatus *st, const char *extra) {
+    int rx = WIN_W - 22;
+
+    /* Clock */
+    if (st->clock_str[0]) {
+        int cw = ui_draw_text(F_XS, st->clock_str, rx, 19, 100, ALIGN_RIGHT, COL_WHITE);
+        rx -= cw + 14;
+    }
+
+    /* Battery percentage + icon */
+    char bat_s[16];
+    snprintf(bat_s, sizeof(bat_s), "%d%%%s", st->bat_pct >= 0 ? st->bat_pct : 0, st->charging ? "+" : "");
+    int bw = ui_draw_text(F_XS, bat_s, rx, 19, 64, ALIGN_RIGHT,
+                          st->charging ? COL_ACCENT : (st->bat_pct >= 0 && st->bat_pct <= 15 ? COL_ERR : COL_GRAY));
+    rx -= bw + 34;
+    draw_battery_icon(rx, 21, st->bat_pct, st->charging);
+    rx -= 26;
+
+    /* WiFi signal icon */
+    draw_wifi_icon(rx, 21, st->wifi_up);
+    rx -= 14;
+
+    /* Sleep timer indicator if active */
+    if (g_sleep_mode != SLEEP_OFF) {
+        char slp[32], slp_tag[44];
+        format_sleep_status(slp, sizeof(slp), SDL_GetTicks());
+        snprintf(slp_tag, sizeof(slp_tag), "定时 %s", slp);
+        int sw = ui_text_width(F_XS, slp_tag) + 14;
+        rx -= sw;
+        ui_fill_round(rx, 19, sw, 24, 6, COL_BLUE_BG);
+        ui_draw_text(F_XS, slp_tag, rx + sw / 2, 20, sw - 4, ALIGN_CENTER, COL_BLUE);
+        rx -= 10;
+    }
+
+    /* Extra page/index + active download progress */
     char dl_part[48] = "";
     if (g_dl_stats.has_active) {
         const DlJobSnap *aj = &g_dl_stats.active_snap;
@@ -1448,22 +2505,100 @@ static void draw_status_right(const PlatformStatus *st, const char *extra) {
         }
     }
 
-    char buf[144];
-    snprintf(buf, sizeof(buf), "%s%s%s%s%s  %d%%%s  %s",
-             dl_part,
-             (dl_part[0] && extra && extra[0]) ? "  " : "",
-             extra ? extra : "",
-             (dl_part[0] || (extra && extra[0])) ? "  " : "",
-             st->wifi_up ? "WiFi" : "离线",
-             st->bat_pct >= 0 ? st->bat_pct : 0,
-             st->charging ? "+" : "",
-             st->clock_str);
-    ui_draw_text(F_XS, buf, WIN_W - 24, 18, 540, ALIGN_RIGHT, COL_GRAY);
+    char left_info[112] = "";
+    if (dl_part[0] && extra && extra[0]) {
+        snprintf(left_info, sizeof(left_info), "%s  ·  %s", dl_part, extra);
+    } else if (dl_part[0]) {
+        snprintf(left_info, sizeof(left_info), "%s", dl_part);
+    } else if (extra && extra[0]) {
+        snprintf(left_info, sizeof(left_info), "%s", extra);
+    }
+    if (left_info[0] && rx > 320) {
+        ui_draw_text(F_XS, left_info, rx, 19, rx - 300, ALIGN_RIGHT,
+                     dl_part[0] ? COL_ACCENT : COL_GRAY);
+    }
 }
 
 static void draw_footer(const char *hint) {
     ui_fill(0, WIN_H - 46, WIN_W, 46, COL_BAR);
-    ui_draw_text(F_XS, hint, 24, WIN_H - 35, WIN_W - 48, ALIGN_LEFT, COL_GRAY);
+    ui_fill(0, WIN_H - 46, WIN_W, 1, (SDL_Color){ 36, 42, 58, 255 });
+    if (!hint || !hint[0]) return;
+
+    int x = 22;
+    const int y_pill = WIN_H - 36;
+    const int y_txt = WIN_H - 35;
+    const char *p = hint;
+    while (*p && x < WIN_W - 40) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *sep = strstr(p, "  ");
+        size_t seg_len = sep ? (size_t)(sep - p) : strlen(p);
+        char seg[96];
+        if (seg_len >= sizeof(seg)) seg_len = sizeof(seg) - 1;
+        memcpy(seg, p, seg_len);
+        seg[seg_len] = '\0';
+
+        char *sp = strchr(seg, ' ');
+        if (sp) {
+            *sp = '\0';
+            const char *key = seg;
+            const char *desc = sp + 1;
+            while (*desc == ' ') desc++;
+
+            int kw = ui_text_width(F_XS, key) + 14;
+            if (kw < 26) kw = 26;
+            int dw = ui_text_width(F_XS, desc);
+            if (x + kw + 6 + dw > WIN_W - 18) break;
+
+            ui_fill_round(x, y_pill, kw, 25, 6, (SDL_Color){ 38, 44, 62, 255 });
+            ui_round_outline(x, y_pill, kw, 25, 6, 1, (SDL_Color){ 66, 76, 102, 255 });
+            ui_draw_text(F_XS, key, x + kw / 2, y_txt, kw - 4, ALIGN_CENTER, COL_WHITE);
+            x += kw + 6;
+            ui_draw_text(F_XS, desc, x, y_txt, WIN_W - x - 18, ALIGN_LEFT, COL_GRAY);
+            x += dw + 16;
+        } else {
+            int sw = ui_draw_text(F_XS, seg, x, y_txt, WIN_W - x - 18, ALIGN_LEFT, COL_GRAY);
+            x += sw + 16;
+        }
+
+        if (!sep) break;
+        p = sep + 2;
+    }
+}
+
+static void draw_mini_player(const EngineSnap *sn) {
+    if (!sn || !sn->valid || !g_queue || sn->track_idx < 0 || sn->track_idx >= g_queue_n) return;
+    SDL_Color acc = COL_ACCENT;
+    if (g_now_work.id > 0) cover_peek_accent(g_now_work.id, &acc);
+
+    const int mx = 24, my = 682, mw = WIN_W - 48, mh = 34;
+    ui_fill_round(mx, my, mw, mh, 8, (SDL_Color){ 24, 29, 43, 255 });
+    ui_round_outline(mx, my, mw, mh, 8, 1, (SDL_Color){ acc.r, acc.g, acc.b, 90 });
+
+    const char *icon = sn->paused ? "⏸" : (sn->buffering ? "…" : "♪");
+    ui_draw_text(F_XS, icon, mx + 14, my + 5, 24, ALIGN_LEFT, sn->paused ? COL_GRAY : acc);
+
+    char t_cur[24], t_dur[24], rtxt[80];
+    fmt_time(sn->elapsed, t_cur, sizeof(t_cur));
+    fmt_time(sn->dur, t_dur, sizeof(t_dur));
+    snprintf(rtxt, sizeof(rtxt), "%s / %s  ·  Y 展开", t_cur, sn->dur > 0 ? t_dur : "--:--");
+    int rw = ui_text_width(F_XS, rtxt);
+    ui_draw_text(F_XS, rtxt, mx + mw - 14, my + 5, 260, ALIGN_RIGHT, COL_GRAY);
+
+    const char *title = g_queue[sn->track_idx].title;
+    int tw = mw - rw - 64;
+    if (tw > 80) {
+        ui_draw_text(F_XS, title, mx + 38, my + 5, tw, ALIGN_LEFT, COL_WHITE);
+    }
+
+    /* Thin progress accent line along bottom edge */
+    double frac = (sn->dur > 0.0) ? (sn->elapsed / sn->dur) : 0.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    int px = mx + 8, pw = mw - 16;
+    ui_fill(px, my + mh - 3, pw, 2, (SDL_Color){ 42, 48, 66, 255 });
+    int fw = (int)(pw * frac);
+    if (fw > 0) ui_fill(px, my + mh - 3, fw, 2, acc);
 }
 
 static void draw_scrollbar(int x, int y, int w, int h, int scroll, int visible, int total, SDL_Color accent) {
@@ -1500,65 +2635,94 @@ static void draw_local_works_body(const EngineSnap *sn) {
         ui_draw_text(F_S, "在作品列表或目录中按 X 即可下载到本地", WIN_W / 2, 368, 760, ALIGN_CENTER, COL_DIM);
     } else {
         const int card_w = WIN_W - 60;
-        for (int row = 0; row < 4; row++) {
-            int idx = g_local_scroll + row;
-            if (idx >= g_local_count) break;
-            const DlWorkEntry *e = &g_local_works[idx];
-            const WorkItem *w = &e->work;
-            int sel = (idx == g_local_sel);
-            int y = 114 + row * 148;
-            int card_h = 138;
+        const int has_mini = (sn && sn->valid) ? 1 : 0;
+        const int row_step = has_mini ? 142 : 148;
+        const int card_h = has_mini ? 134 : 138;
+        const int base_y = has_mini ? 111 : 114;
+        const int cov_sz = has_mini ? 116 : 120;
+        /* Two-pass Z-order: draw unselected rows first, selected row last so popped cover & glow layer cleanly above neighbors */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int row = 0; row < 4; row++) {
+                int idx = g_local_scroll + row;
+                if (idx >= g_local_count) break;
+                int sel = (idx == g_local_sel);
+                if (sel != pass) continue;
+                const DlWorkEntry *e = &g_local_works[idx];
+                const WorkItem *w = &e->work;
+                int y = base_y + row * row_step;
 
-            ui_fill_round(24, y, card_w, card_h, 14, sel ? COL_CARD_SEL : COL_CARD);
-            if (sel) ui_rect_outline(24, y, card_w, card_h, 2, COL_ACCENT);
+                draw_card_frame(24, y, card_w, card_h, 14, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
 
-            SDL_Color acc = COL_ACCENT;
-            SDL_Texture *cov = cover_get_tex(w->id, 0, &acc);
-            if (cov) {
-                SDL_Rect dst = { 34, y + 9, 120, 120 };
-                SDL_RenderCopy(ui_renderer(), cov, NULL, &dst);
-            } else {
-                ui_draw_placeholder(34, y + 9, 120, 0);
+                SDL_Color acc = COL_ACCENT;
+                SDL_Texture *cov = cover_get_tex(w->id, 0, &acc);
+                int draw_sz = sel ? (cov_sz + 26) : cov_sz;
+                int cov_x = sel ? 17 : 34;
+                int cov_y = y + (card_h - draw_sz) / 2;
+                int cov_r = (draw_sz * 12 + 80) / 160;
+                if (sel) {
+                    ui_draw_cover_glow(cov_x, cov_y, draw_sz, cov_r, 38, acc, 0.45f, 0.45f, 1.38f);
+                }
+                if (cov) {
+                    SDL_Rect dst = { cov_x, cov_y, draw_sz, draw_sz };
+                    SDL_RenderCopy(ui_renderer(), cov, NULL, &dst);
+                } else {
+                    ui_draw_placeholder(cov_x, cov_y, draw_sz, 0);
+                }
+                if (sel) {
+                    ui_draw_cover_rim(cov_x, cov_y, draw_sz, cov_r, acc, 0.45f, 0.45f, 1.38f);
+                } else {
+                    ui_round_outline(cov_x, cov_y, draw_sz, draw_sz, cov_r, 1, (SDL_Color){ 255, 255, 255, 24 });
+                }
+
+                int cx = sel ? 186 : 170;
+                int cw = card_w - (sel ? 176 : 160);
+                ui_draw_text_wrap(F_S, w->title, cx, y + 8, cw, 58, COL_WHITE);
+
+                char meta[384];
+                if (w->vas[0]) {
+                    snprintf(meta, sizeof(meta), "%.140s  ·  %.220s",
+                             w->circle[0] ? w->circle : "未知社团", w->vas);
+                } else {
+                    snprintf(meta, sizeof(meta), "%.255s",
+                             w->circle[0] ? w->circle : "未知社团");
+                }
+                ui_draw_text(F_XS, meta, cx, y + 72, cw, ALIGN_LEFT, COL_GRAY);
+
+                int bx = cx;
+                if (e->is_downloading) {
+                    bx += draw_badge(bx, y + 102, "下载中", COL_BADGE, COL_ACCENT) + 10;
+                } else if (e->total_work_tracks > 0 && e->downloaded_tracks >= e->total_work_tracks) {
+                    bx += draw_badge(bx, y + 102, "完整", COL_BADGE, COL_ACCENT) + 10;
+                } else {
+                    char part_s[32];
+                    snprintf(part_s, sizeof(part_s), "部分 %d/%d",
+                             e->downloaded_tracks,
+                             e->total_work_tracks > 0 ? e->total_work_tracks : e->downloaded_tracks);
+                    bx += draw_badge(bx, y + 102, part_s, COL_BLUE_BG, COL_BLUE) + 10;
+                }
+                if (e->has_local_lrc) {
+                    bx += draw_badge(bx, y + 102, "字幕", COL_BADGE, COL_ACCENT) + 10;
+                }
+                {
+                    const ResumeEntry *re = resume_find(w->id);
+                    if (re && re->position_sec >= 8.0) {
+                        char rtm[20], rlbl[32];
+                        fmt_time(re->position_sec, rtm, sizeof(rtm));
+                        snprintf(rlbl, sizeof(rlbl), "续播 %s", rtm);
+                        bx += draw_badge(bx, y + 102, rlbl, COL_BLUE_BG, COL_BLUE) + 10;
+                    }
+                }
+
+                char sz[32], sub[128];
+                dl_fmt_bytes(e->total_bytes, sz, sizeof(sz));
+                snprintf(sub, sizeof(sub), "RJ%d  ·  %d轨  ·  %s", w->id, e->downloaded_tracks, sz);
+                ui_draw_text(F_XS, sub, bx, y + 103, cw - (bx - cx), ALIGN_LEFT, COL_DIM);
             }
-
-            int cx = 170;
-            int cw = card_w - 160;
-            ui_draw_text_wrap(F_S, w->title, cx, y + 8, cw, 58, COL_WHITE);
-
-            char meta[384];
-            if (w->vas[0]) {
-                snprintf(meta, sizeof(meta), "%.140s  ·  %.220s",
-                         w->circle[0] ? w->circle : "未知社团", w->vas);
-            } else {
-                snprintf(meta, sizeof(meta), "%.255s",
-                         w->circle[0] ? w->circle : "未知社团");
-            }
-            ui_draw_text(F_XS, meta, cx, y + 72, cw, ALIGN_LEFT, COL_GRAY);
-
-            int bx = cx;
-            if (e->is_downloading) {
-                bx += draw_badge(bx, y + 102, "下载中", COL_BADGE, COL_ACCENT) + 10;
-            } else if (e->total_work_tracks > 0 && e->downloaded_tracks >= e->total_work_tracks) {
-                bx += draw_badge(bx, y + 102, "完整", COL_BADGE, COL_ACCENT) + 10;
-            } else {
-                char part_s[32];
-                snprintf(part_s, sizeof(part_s), "部分 %d/%d",
-                         e->downloaded_tracks,
-                         e->total_work_tracks > 0 ? e->total_work_tracks : e->downloaded_tracks);
-                bx += draw_badge(bx, y + 102, part_s, COL_BLUE_BG, COL_BLUE) + 10;
-            }
-            if (e->has_local_lrc) {
-                bx += draw_badge(bx, y + 102, "字幕", COL_BADGE, COL_ACCENT) + 10;
-            }
-
-            char sz[32], sub[128];
-            dl_fmt_bytes(e->total_bytes, sz, sizeof(sz));
-            snprintf(sub, sizeof(sub), "RJ%d  ·  %d轨  ·  %s", w->id, e->downloaded_tracks, sz);
-            ui_draw_text(F_XS, sub, bx, y + 103, cw - (bx - cx), ALIGN_LEFT, COL_DIM);
         }
-        draw_scrollbar(WIN_W - 22, 114, 8, 582, g_local_scroll, 4, g_local_count, COL_ACCENT);
+        draw_scrollbar(WIN_W - 22, base_y, 8, row_step * 3 + card_h, g_local_scroll, 4, g_local_count, COL_ACCENT);
     }
 
+    draw_mini_player(sn);
     if (sn->valid) {
         draw_footer("A 离线打开  X 管理/删除  L2/R2 下载队列  L1/R1 切页签  Y 回播放页  Select 息屏");
     } else {
@@ -1568,13 +2732,18 @@ static void draw_local_works_body(const EngineSnap *sn) {
 
 static void draw_works(const PlatformStatus *st, const EngineSnap *sn) {
     ui_fill(0, 0, WIN_W, 64, COL_BAR);
-    int tx = 24;
-    for (int i = 0; i < UI_TAB_COUNT; i++) {
-        int active = ((int)g_tab == i);
-        int w = ui_text_width(F_S, TAB_NAMES[i]);
-        ui_draw_text(F_S, TAB_NAMES[i], tx, 17, 100, ALIGN_LEFT, active ? COL_WHITE : COL_DIM);
-        if (active) ui_fill_round(tx, 54, w, 4, 2, COL_ACCENT);
-        tx += w + 24;
+    if (g_tab < UI_TAB_LOCAL && g_filter_kind != WORK_FILTER_NONE) {
+        int fx = 24 + draw_badge(24, 19, "筛选", COL_BLUE_BG, COL_BLUE) + 12;
+        ui_draw_text(F_S, g_filter_label, fx, 17, 420, ALIGN_LEFT, COL_WHITE);
+    } else {
+        int tx = 24;
+        for (int i = 0; i < UI_TAB_COUNT; i++) {
+            int active = ((int)g_tab == i);
+            int w = ui_text_width(F_S, TAB_NAMES[i]);
+            ui_draw_text(F_S, TAB_NAMES[i], tx, 17, 100, ALIGN_LEFT, active ? COL_WHITE : COL_DIM);
+            if (active) ui_fill_round(tx, 54, w, 4, 2, COL_ACCENT);
+            tx += w + 24;
+        }
     }
 
     if (g_tab == UI_TAB_LOCAL) {
@@ -1610,65 +2779,102 @@ static void draw_works(const PlatformStatus *st, const EngineSnap *sn) {
         ui_draw_text(F_M, "当前分类暂无作品", WIN_W / 2, 340, 600, ALIGN_CENTER, COL_GRAY);
     } else {
         const int card_w = WIN_W - 60;
-        for (int row = 0; row < 4; row++) {
-            int idx = g_works_scroll + row;
-            if (idx >= g_works.count) break;
-            const WorkItem *w = &g_works.items[idx];
-            int sel = (idx == g_works_sel);
-            int y = 78 + row * 158;
-            int card_h = 146;
+        const int has_mini = (sn && sn->valid) ? 1 : 0;
+        const int row_step = has_mini ? 151 : 158;
+        const int card_h = has_mini ? 142 : 146;
+        const int base_y = has_mini ? 74 : 78;
+        const int cov_sz = has_mini ? 124 : 128;
+        /* Two-pass Z-order: draw unselected rows first, selected row last so popped cover & glow layer cleanly above neighbors */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int row = 0; row < 4; row++) {
+                int idx = g_works_scroll + row;
+                if (idx >= g_works.count) break;
+                int sel = (idx == g_works_sel);
+                if (sel != pass) continue;
+                const WorkItem *w = &g_works.items[idx];
+                int y = base_y + row * row_step;
 
-            ui_fill_round(24, y, card_w, card_h, 14, sel ? COL_CARD_SEL : COL_CARD);
-            if (sel) ui_rect_outline(24, y, card_w, card_h, 2, COL_ACCENT);
+                draw_card_frame(24, y, card_w, card_h, 14, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
 
-            SDL_Color acc = COL_ACCENT;
-            SDL_Texture *cov = cover_get_tex(w->id, 0, &acc);
-            if (cov) {
-                SDL_Rect dst = { 34, y + 9, 128, 128 };
-                SDL_RenderCopy(ui_renderer(), cov, NULL, &dst);
-            } else {
-                ui_draw_placeholder(34, y + 9, 128, 0);
-            }
-
-            int cx = 180;
-            int cw = card_w - 170;
-            ui_draw_text_wrap(F_S, w->title, cx, y + 10, cw, 62, COL_WHITE);
-
-            char meta[384];
-            if (w->vas[0]) {
-                snprintf(meta, sizeof(meta), "%.140s  ·  %.220s",
-                         w->circle[0] ? w->circle : "未知社团", w->vas);
-            } else {
-                snprintf(meta, sizeof(meta), "%.255s",
-                         w->circle[0] ? w->circle : "未知社团");
-            }
-            ui_draw_text(F_XS, meta, cx, y + 78, cw, ALIGN_LEFT, COL_GRAY);
-
-            int bx = cx;
-            if (w->has_lyric) {
-                bx += draw_badge(bx, y + 108, "字幕", COL_BADGE, COL_ACCENT) + 10;
-            }
-            int dl_n = 0, tot_n = 0;
-            if (dl_get_work_status(w->id, &dl_n, &tot_n) == 0 && dl_n > 0) {
-                if (tot_n > 0 && dl_n >= tot_n) {
-                    bx += draw_badge(bx, y + 108, "已下载", COL_BADGE, COL_ACCENT) + 10;
-                } else {
-                    bx += draw_badge(bx, y + 108, "部分下", COL_BLUE_BG, COL_BLUE) + 10;
+                SDL_Color acc = COL_ACCENT;
+                SDL_Texture *cov = cover_get_tex(w->id, 0, &acc);
+                int draw_sz = sel ? (cov_sz + 28) : cov_sz;
+                int cov_x = sel ? 16 : 34;
+                int cov_y = y + (card_h - draw_sz) / 2;
+                int cov_r = (draw_sz * 12 + 80) / 160;
+                if (sel) {
+                    ui_draw_cover_glow(cov_x, cov_y, draw_sz, cov_r, 38, acc, 0.45f, 0.45f, 1.38f);
                 }
+                if (cov) {
+                    SDL_Rect dst = { cov_x, cov_y, draw_sz, draw_sz };
+                    SDL_RenderCopy(ui_renderer(), cov, NULL, &dst);
+                } else {
+                    ui_draw_placeholder(cov_x, cov_y, draw_sz, 0);
+                }
+                if (sel) {
+                    ui_draw_cover_rim(cov_x, cov_y, draw_sz, cov_r, acc, 0.45f, 0.45f, 1.38f);
+                } else {
+                    ui_round_outline(cov_x, cov_y, draw_sz, draw_sz, cov_r, 1, (SDL_Color){ 255, 255, 255, 24 });
+                }
+
+                int cx = sel ? 196 : 180;
+                int cw = card_w - (sel ? 186 : 170);
+                ui_draw_text_wrap(F_S, w->title, cx, y + 10, cw, 62, COL_WHITE);
+
+                char meta[384];
+                if (w->vas[0]) {
+                    snprintf(meta, sizeof(meta), "%.140s  ·  %.220s",
+                             w->circle[0] ? w->circle : "未知社团", w->vas);
+                } else {
+                    snprintf(meta, sizeof(meta), "%.255s",
+                             w->circle[0] ? w->circle : "未知社团");
+                }
+                ui_draw_text(F_XS, meta, cx, y + 78, cw, ALIGN_LEFT, COL_GRAY);
+
+                int bx = cx;
+                if (w->has_lyric) {
+                    bx += draw_badge(bx, y + 108, "字幕", COL_BADGE, COL_ACCENT) + 10;
+                }
+                int dl_n = 0, tot_n = 0;
+                if (dl_get_work_status(w->id, &dl_n, &tot_n) == 0 && dl_n > 0) {
+                    if (tot_n > 0 && dl_n >= tot_n) {
+                        bx += draw_badge(bx, y + 108, "已下载", COL_BADGE, COL_ACCENT) + 10;
+                    } else {
+                        bx += draw_badge(bx, y + 108, "部分下", COL_BLUE_BG, COL_BLUE) + 10;
+                    }
+                }
+                {
+                    const ResumeEntry *re = resume_find(w->id);
+                    if (re && re->position_sec >= 8.0) {
+                        char rtm[20], rlbl[32];
+                        fmt_time(re->position_sec, rtm, sizeof(rtm));
+                        snprintf(rlbl, sizeof(rlbl), "续播 %s", rtm);
+                        bx += draw_badge(bx, y + 108, rlbl, COL_BLUE_BG, COL_BLUE) + 10;
+                    }
+                }
+                char dur[32];
+                fmt_time(w->total_duration, dur, sizeof(dur));
+                char sub[128];
+                snprintf(sub, sizeof(sub), "RJ%d   %s   %s", w->id, w->release[0] ? w->release : "", w->total_duration > 0 ? dur : "");
+                ui_draw_text(F_XS, sub, bx, y + 109, cw - (bx - cx), ALIGN_LEFT, COL_DIM);
             }
-            char dur[32];
-            fmt_time(w->total_duration, dur, sizeof(dur));
-            char sub[128];
-            snprintf(sub, sizeof(sub), "RJ%d   %s   %s", w->id, w->release[0] ? w->release : "", w->total_duration > 0 ? dur : "");
-            ui_draw_text(F_XS, sub, bx, y + 109, cw - (bx - cx), ALIGN_LEFT, COL_DIM);
         }
-        draw_scrollbar(WIN_W - 22, 78, 8, 620, g_works_scroll, 4, g_works.count, COL_ACCENT);
+        draw_scrollbar(WIN_W - 22, base_y, 8, row_step * 3 + card_h, g_works_scroll, 4, g_works.count, COL_ACCENT);
     }
 
-    if (sn->valid) {
-        draw_footer("A 打开  X 下载/菜单  L1/R1 切页签  L2/R2 翻页  Y 回播放页  Select 息屏");
+    draw_mini_player(sn);
+    if (g_filter_kind != WORK_FILTER_NONE) {
+        draw_footer("A 打开  B 返回全部  X 操作/跳页  L2/R2 翻页  L1/R1 切页签");
+    } else if (g_tab == UI_TAB_RANDOM) {
+        if (sn->valid) {
+            draw_footer("A 打开  L2/R2 换一批  X 操作/换一批  L1/R1 切页签  Y 回播放页");
+        } else {
+            draw_footer("A 打开  L2/R2 换一批  X 操作/换一批  L1/R1 切页签  Select 息屏");
+        }
+    } else if (sn->valid) {
+        draw_footer("A 打开  X 操作/跳页  L1/R1 切页签  L2/R2 翻页  Y 回播放页  Select 息屏");
     } else {
-        draw_footer("A 打开  X 下载/刷新  L1/R1 切页签  L2/R2 翻页  Select 息屏  Menu 菜单");
+        draw_footer("A 打开  X 操作/跳页  L1/R1 切页签  L2/R2 翻页  Select 息屏  Menu 菜单");
     }
 }
 
@@ -1703,64 +2909,113 @@ static void draw_tracks(const PlatformStatus *st, const EngineSnap *sn) {
     } else {
         const int vis = 9;
         const int row_w = WIN_W - 60;
+        const int has_mini = (sn && sn->valid) ? 1 : 0;
+        const int row_step = has_mini ? 62 : 64;
+        const int row_h = has_mini ? 54 : 56;
+        const int base_y = has_mini ? 118 : 122;
         for (int r = 0; r < vis; r++) {
             int i = g_track_scroll + r;
             if (i >= g_disp_count) break;
             int ni = g_disp_nodes[i];
             const TrackNode *n = &g_tree.nodes[ni];
             int sel = (i == g_track_sel);
-            int y = 122 + r * 64;
+            int y = base_y + r * row_step;
             int playing = (n->type == NODE_AUDIO && sn->valid && sn->work_id == g_tree.work_id && sn->api_track_index == n->track_index);
 
-            ui_fill_round(24, y, row_w, 56, 10, sel ? COL_CARD_SEL : COL_CARD);
-            if (sel) ui_rect_outline(24, y, row_w, 56, 2, COL_ACCENT);
+            draw_card_frame(24, y, row_w, row_h, 10, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
 
             if (n->type == NODE_FOLDER) {
-                ui_fill_round(38, y + 13, 64, 30, 6, COL_BADGE);
-                ui_draw_text(F_XS, "目录", 70, y + 15, 60, ALIGN_CENTER, COL_ACCENT);
+                ui_fill_round(38, y + 12, 64, 30, 6, COL_BADGE);
+                ui_draw_text(F_XS, "目录", 70, y + 14, 60, ALIGN_CENTER, COL_ACCENT);
+                int right_x = 24 + row_w - 14;
                 if (g_tracks_local_mode) {
                     char rinfo[48], sz[24];
                     dl_fmt_bytes(n->local_size, sz, sizeof(sz));
                     snprintf(rinfo, sizeof(rinfo), "%d轨 · %s", n->local_track_count, sz);
-                    ui_draw_text(F_S, n->title, 116, y + 13, row_w - 280, ALIGN_LEFT, COL_WHITE);
-                    ui_draw_text(F_XS, rinfo, 24 + row_w - 16, y + 16, 170, ALIGN_RIGHT, COL_GRAY);
+                    int rw = ui_draw_text(F_XS, rinfo, right_x, y + 15, 170, ALIGN_RIGHT, COL_GRAY);
+                    right_x -= rw + 10;
                 } else {
-                    int ftot = 0, floc = 0;
-                    dl_count_subtree_audio(&g_tree, ni, &ftot, &floc);
+                    int ftot = n->total_track_count;
+                    int floc = n->local_track_count;
                     if (floc > 0) {
                         int full = (ftot > 0 && floc >= ftot);
-                        draw_badge(24 + row_w - 78, y + 15, full ? "已下" : "部分",
+                        const char *dl_txt = full ? "已下" : "部分";
+                        int bw = ui_text_width(F_XS, dl_txt) + 18;
+                        if (bw < 54) bw = 54;
+                        right_x -= bw;
+                        draw_badge(right_x, y + 14, dl_txt,
                                    full ? COL_BADGE : COL_BLUE_BG, full ? COL_ACCENT : COL_BLUE);
-                        ui_draw_text(F_S, n->title, 116, y + 13, row_w - 196, ALIGN_LEFT, COL_WHITE);
-                    } else {
-                        ui_draw_text(F_S, n->title, 116, y + 13, row_w - 116, ALIGN_LEFT, COL_WHITE);
+                        right_x -= 8;
                     }
+                }
+                if (n->is_resume) {
+                    int bw = ui_text_width(F_XS, "续播") + 18;
+                    if (bw < 54) bw = 54;
+                    right_x -= bw;
+                    draw_badge(right_x, y + 14, "续播", COL_BLUE_BG, COL_BLUE);
+                    right_x -= 8;
+                }
+                int title_w = right_x - 116;
+                if (title_w < 80) title_w = 80;
+                if (sel) {
+                    if (ui_draw_text_marquee(F_S, n->title, 116, y + 12, title_w, COL_WHITE, SDL_GetTicks() - g_track_sel_ms)) {
+                        g_marquee_active = 1;
+                    }
+                } else {
+                    ui_draw_text(F_S, n->title, 116, y + 12, title_w, ALIGN_LEFT, COL_WHITE);
                 }
             } else {
                 char dur[24];
                 fmt_time(n->duration, dur, sizeof(dur));
-                ui_draw_text(F_S, playing ? "♪" : "•", 40, y + 13, 30, ALIGN_LEFT, playing ? COL_ACCENT : COL_DIM);
+                ui_draw_text(F_S, playing ? "♪" : "•", 40, y + 12, 30, ALIGN_LEFT, playing ? COL_ACCENT : COL_DIM);
+                SDL_Color tcol = playing ? COL_ACCENT : COL_WHITE;
+                int right_x = 24 + row_w - 14;
                 if (g_tracks_local_mode) {
                     char rinfo[48], sz[24];
                     dl_fmt_bytes(n->local_size, sz, sizeof(sz));
                     snprintf(rinfo, sizeof(rinfo), "%s · %s", dur, sz);
-                    ui_draw_text(F_S, n->title, 76, y + 13, row_w - 260, ALIGN_LEFT, playing ? COL_ACCENT : COL_WHITE);
-                    ui_draw_text(F_XS, rinfo, 24 + row_w - 16, y + 16, 190, ALIGN_RIGHT, COL_GRAY);
+                    int rw = ui_draw_text(F_XS, rinfo, right_x, y + 15, 190, ALIGN_RIGHT, COL_GRAY);
+                    right_x -= rw + 10;
                 } else {
-                    int is_dl = (dl_get_local_track_path(g_tree.work_id, n->track_index, NULL, 0) == 0);
-                    if (is_dl) {
-                        draw_badge(24 + row_w - 178, y + 15, "已下", COL_BADGE, COL_ACCENT);
-                        ui_draw_text(F_S, n->title, 76, y + 13, row_w - 252, ALIGN_LEFT, playing ? COL_ACCENT : COL_WHITE);
-                    } else {
-                        ui_draw_text(F_S, n->title, 76, y + 13, row_w - 160, ALIGN_LEFT, playing ? COL_ACCENT : COL_WHITE);
+                    int dw = ui_draw_text(F_XS, dur, right_x, y + 15, 110, ALIGN_RIGHT, COL_GRAY);
+                    right_x -= dw + 10;
+                    if (n->is_local) {
+                        int bw = ui_text_width(F_XS, "已下") + 18;
+                        if (bw < 54) bw = 54;
+                        right_x -= bw;
+                        draw_badge(right_x, y + 14, "已下", COL_BADGE, COL_ACCENT);
+                        right_x -= 8;
                     }
-                    ui_draw_text(F_XS, dur, 24 + row_w - 16, y + 16, 110, ALIGN_RIGHT, COL_GRAY);
+                }
+                if (n->is_resume) {
+                    const ResumeEntry *re = resume_find(g_tree.work_id);
+                    char rlbl[32] = "续播";
+                    if (re && re->position_sec >= 8.0) {
+                        char rtm[20];
+                        fmt_time(re->position_sec, rtm, sizeof(rtm));
+                        snprintf(rlbl, sizeof(rlbl), "续播 %s", rtm);
+                    }
+                    int bw = ui_text_width(F_XS, rlbl) + 18;
+                    if (bw < 54) bw = 54;
+                    right_x -= bw;
+                    draw_badge(right_x, y + 14, rlbl, COL_BLUE_BG, COL_BLUE);
+                    right_x -= 8;
+                }
+                int title_w = right_x - 76;
+                if (title_w < 80) title_w = 80;
+                if (sel) {
+                    if (ui_draw_text_marquee(F_S, n->title, 76, y + 12, title_w, tcol, SDL_GetTicks() - g_track_sel_ms)) {
+                        g_marquee_active = 1;
+                    }
+                } else {
+                    ui_draw_text(F_S, n->title, 76, y + 12, title_w, ALIGN_LEFT, tcol);
                 }
             }
         }
-        draw_scrollbar(WIN_W - 22, 122, 8, 568, g_track_scroll, vis, g_disp_count, COL_ACCENT);
+        draw_scrollbar(WIN_W - 22, base_y, 8, row_step * (vis - 1) + row_h, g_track_scroll, vis, g_disp_count, COL_ACCENT);
     }
 
+    draw_mini_player(sn);
     if (g_tracks_local_mode) {
         draw_footer("A 进入/离线播放  B 返回上级  X 删除管理  Y 正在播放  Select 息屏");
     } else {
@@ -1797,8 +3052,7 @@ static void draw_dl_queue(const PlatformStatus *st) {
             int y = 114 + r * 148;
             int card_h = 138;
 
-            ui_fill_round(24, y, card_w, card_h, 14, sel ? COL_CARD_SEL : COL_CARD);
-            if (sel) ui_rect_outline(24, y, card_w, card_h, 2, COL_ACCENT);
+            draw_card_frame(24, y, card_w, card_h, 14, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
 
             const char *st_txt = "排队中";
             SDL_Color st_bg = COL_BLUE_BG, st_fg = COL_BLUE;
@@ -1914,23 +3168,30 @@ static void draw_lyric_block(int bx, int by, int bw, int bh,
         return;
     }
 
-    int ms = (int)(sn->elapsed * 1000.0);
+    double disp_el = g_seek_pending ? g_seek_target : sn->elapsed;
+    int ms = (int)(disp_el * 1000.0) + g_lrc_offset_ms;
     int li = find_lrc_index(&g_now_lrc, ms);
+    int cur_i = (li >= 0) ? li : 0;
     const char *prev_t = (li > 0) ? g_now_lrc.lines[li - 1].text : "";
-    const char *curr_t = (li >= 0) ? g_now_lrc.lines[li].text : g_now_lrc.lines[0].text;
-    const char *next_t = (li >= 0 && li + 1 < g_now_lrc.count) ? g_now_lrc.lines[li + 1].text
-                       : (li < 0 && g_now_lrc.count > 1) ? g_now_lrc.lines[1].text : "";
+    const char *curr_t = g_now_lrc.lines[cur_i].text;
+    const char *curr_tr = g_now_lrc.lines[cur_i].trans;
+    const char *next_t = (cur_i + 1 < g_now_lrc.count) ? g_now_lrc.lines[cur_i + 1].text : "";
 
     int pad_x = 24;
     int tw = bw - pad_x * 2;
-    int side_max_h = 48;
+    int side_max_h = 44;
+    int main_h_cap = (curr_tr && curr_tr[0]) ? 86 : max_main_h;
+    SDL_Color c_trans = { 172, 206, 232, 255 };
+
     int h_prev = (prev_t && prev_t[0]) ? ui_measure_text_wrap(f_side, prev_t, tw, side_max_h, c_prev) : 0;
-    int h_curr = (curr_t && curr_t[0]) ? ui_measure_text_wrap(f_main, curr_t, tw, max_main_h, c_curr) : 0;
+    int h_curr = (curr_t && curr_t[0]) ? ui_measure_text_wrap(f_main, curr_t, tw, main_h_cap, c_curr) : 0;
+    int h_tr   = (curr_tr && curr_tr[0]) ? ui_measure_text_wrap(F_S, curr_tr, tw, 56, c_trans) : 0;
     int h_next = (next_t && next_t[0]) ? ui_measure_text_wrap(f_side, next_t, tw, side_max_h, c_next) : 0;
 
-    int total_h = h_prev + h_curr + h_next;
+    int total_h = h_prev + h_curr + h_tr + h_next;
     if (h_prev > 0 && h_curr > 0) total_h += gap;
-    if (h_curr > 0 && h_next > 0) total_h += gap;
+    if (h_curr > 0 && h_tr > 0)   total_h += 6;
+    if ((h_curr > 0 || h_tr > 0) && h_next > 0) total_h += gap;
 
     int y = by + (bh - total_h) / 2;
     if (y < by + 8) y = by + 8;
@@ -1940,8 +3201,12 @@ static void draw_lyric_block(int bx, int by, int bw, int bh,
         y += h_prev + gap;
     }
     if (h_curr > 0) {
-        ui_draw_text_wrap_align(f_main, curr_t, bx + pad_x, y, tw, max_main_h, ALIGN_CENTER, c_curr);
-        y += h_curr + gap;
+        ui_draw_text_wrap_align(f_main, curr_t, bx + pad_x, y, tw, main_h_cap, ALIGN_CENTER, c_curr);
+        y += h_curr + (h_tr > 0 ? 6 : gap);
+    }
+    if (h_tr > 0) {
+        ui_draw_text_wrap_align(F_S, curr_tr, bx + pad_x, y, tw, 56, ALIGN_CENTER, c_trans);
+        y += h_tr + gap;
     }
     if (h_next > 0) {
         ui_draw_text_wrap_align(f_side, next_t, bx + pad_x, y, tw, side_max_h, ALIGN_CENTER, c_next);
@@ -1959,7 +3224,8 @@ static void draw_lyric_multi(int bx, int by, int bw, int bh, const EngineSnap *s
         return;
     }
 
-    int ms = (int)(sn->elapsed * 1000.0);
+    double disp_el = g_seek_pending ? g_seek_target : sn->elapsed;
+    int ms = (int)(disp_el * 1000.0) + g_lrc_offset_ms;
     int li = find_lrc_index(&g_now_lrc, ms);
     int cur_idx = (li >= 0) ? li : 0;
 
@@ -2031,16 +3297,22 @@ static void draw_lyric_multi(int bx, int by, int bw, int bh, const EngineSnap *s
     }
 }
 
-static void draw_now_dim(const EngineSnap *sn) {
+static void draw_now_dim(const PlatformStatus *st, const EngineSnap *sn) {
     SDL_Color accent = COL_ACCENT;
     SDL_Texture *cov = cover_get_tex(g_now_work.id, 1, &accent);
 
-    int cov_sz = 380;
-    int cov_x = 32;
-    int cov_y = 132;
+    int cov_sz = 340;
+    int cov_x = 46;
+    int cov_y = 64;
 
-    SDL_Color glow = { accent.r, accent.g, accent.b, 18 };
-    ui_fill_round(cov_x - 8, cov_y - 8, cov_sz + 16, cov_sz + 16, 24, glow);
+    float vu_l = 0.0f, vu_r = 0.0f;
+    engine_get_vu(&vu_l, &vu_r);
+    int playing_now = (sn->valid && !sn->paused && !sn->buffering && !sn->ended);
+    float dim_avg_vu = playing_now ? 0.5f * (vu_l + vu_r) : 0.0f;
+    int dim_spread = 42 + (int)(24.0f * dim_avg_vu + 0.5f);
+    float dim_glow_int = playing_now ? 1.15f : 0.55f;
+    ui_draw_cover_glow(cov_x, cov_y, cov_sz, 16, dim_spread, accent,
+                       playing_now ? vu_l : 0.0f, playing_now ? vu_r : 0.0f, dim_glow_int);
 
     if (cov) {
         SDL_Rect dst = { cov_x, cov_y, cov_sz, cov_sz };
@@ -2048,13 +3320,43 @@ static void draw_now_dim(const EngineSnap *sn) {
     } else {
         ui_draw_placeholder(cov_x, cov_y, cov_sz, 1);
     }
+    ui_draw_cover_rim(cov_x, cov_y, cov_sz, 16, accent,
+                      playing_now ? vu_l : 0.0f, playing_now ? vu_r : 0.0f, dim_glow_int);
+
+    /* V4: Soft bedside clock, battery, track index & sleep timer below cover */
+    int cx = cov_x + cov_sz / 2;
+    SDL_Color c_clk = { 198, 206, 222, 255 };
+    SDL_Color c_sub = { 138, 146, 166, 255 };
+    if (st && st->clock_str[0]) {
+        ui_draw_text(F_XL, st->clock_str, cx, 434, 340, ALIGN_CENTER, c_clk);
+    }
+    char sub_info[64];
+    if (sn->valid && g_queue_n > 0) {
+        snprintf(sub_info, sizeof(sub_info), "第 %d/%d 轨  ·  电量 %d%%%s",
+                 sn->track_idx + 1, g_queue_n,
+                 (st && st->bat_pct >= 0) ? st->bat_pct : 0,
+                 (st && st->charging) ? "+" : "");
+    } else {
+        snprintf(sub_info, sizeof(sub_info), "电量 %d%%%s",
+                 (st && st->bat_pct >= 0) ? st->bat_pct : 0,
+                 (st && st->charging) ? "+" : "");
+    }
+    ui_draw_text(F_S, sub_info, cx, 494, 360, ALIGN_CENTER, c_sub);
+
+    if (g_sleep_mode != SLEEP_OFF) {
+        char slp[32], slp_lbl[64];
+        format_sleep_status(slp, sizeof(slp), SDL_GetTicks());
+        snprintf(slp_lbl, sizeof(slp_lbl), "睡眠定时 · %s", slp);
+        ui_draw_text(F_S, slp_lbl, cx, 536, 360, ALIGN_CENTER, COL_BLUE);
+    }
 
     /* Right column: multi-line context lyrics */
-    draw_lyric_multi(436, 24, 560, 616, sn);
+    draw_lyric_multi(428, 24, 568, 616, sn);
 
     /* Bottom progress bar + exit hint */
+    double disp_el = g_seek_pending ? g_seek_target : sn->elapsed;
     char t_cur[24], t_dur[24];
-    fmt_time(sn->elapsed, t_cur, sizeof(t_cur));
+    fmt_time(disp_el, t_cur, sizeof(t_cur));
     fmt_time(sn->dur, t_dur, sizeof(t_dur));
 
     SDL_Color c_time = { 170, 178, 194, 255 };
@@ -2064,15 +3366,15 @@ static void draw_now_dim(const EngineSnap *sn) {
         (uint8_t)(accent.b * 75 / 100),
         255
     };
-    const char *state = sn->paused ? "已暂停 · 按 Start 键退出"
-                      : (sn->buffering ? "缓冲中 · 按 Start 键退出" : "暗屏专注 · 按 Start 键退出");
+    const char *state = sn->paused ? "已暂停 · 双击A继续 · Start退出"
+                      : (sn->buffering ? "缓冲中 · Start退出" : "暗屏专注 · 双击A暂停 · Start退出");
     ui_draw_text(F_S, t_cur, 40, 668, 140, ALIGN_LEFT, c_time);
-    ui_draw_text(F_S, state, WIN_W / 2, 668, 460, ALIGN_CENTER, sn->paused ? c_time : c_hint);
+    ui_draw_text(F_S, state, WIN_W / 2, 668, 520, ALIGN_CENTER, sn->paused ? c_time : c_hint);
     ui_draw_text(F_S, sn->dur > 0 ? t_dur : "--:--", WIN_W - 40, 668, 140, ALIGN_RIGHT, c_time);
 
     int bar_x = 40, bar_y = 714, bar_w = WIN_W - 80, bar_h = 12;
     ui_fill_round(bar_x, bar_y, bar_w, bar_h, 6, (SDL_Color){ 36, 40, 52, 255 });
-    double frac = (sn->dur > 0.0) ? (sn->elapsed / sn->dur) : 0.0;
+    double frac = (sn->dur > 0.0) ? (disp_el / sn->dur) : 0.0;
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     int fw = (int)(bar_w * frac);
@@ -2088,32 +3390,70 @@ static void draw_now_dim(const EngineSnap *sn) {
     }
 }
 
+static void draw_vu_bars(int cx, int cy, float vu_l, float vu_r, SDL_Color col, int active) {
+    static const float WEIGHTS[5] = { 1.0f, 0.85f, 0.70f, 0.52f, 0.36f };
+    SDL_Color dim = { col.r, col.g, col.b, 50 };
+    for (int i = 0; i < 5; i++) {
+        float lv = active ? (vu_l * WEIGHTS[i]) : 0.0f;
+        float rv = active ? (vu_r * WEIGHTS[i]) : 0.0f;
+        int hl = 4 + (int)(lv * 18.0f + 0.5f);
+        int hr = 4 + (int)(rv * 18.0f + 0.5f);
+        if (hl > 22) hl = 22;
+        if (hr > 22) hr = 22;
+        int lx = cx - 72 - i * 8;
+        int rx = cx + 68 + i * 8;
+        ui_fill_round(lx, cy - hl / 2, 4, hl, 2, (active && lv > 0.04f) ? col : dim);
+        ui_fill_round(rx, cy - hr / 2, 4, hr, 2, (active && rv > 0.04f) ? col : dim);
+    }
+}
+
 static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     if (platform_is_dim_mode()) {
-        draw_now_dim(sn);
+        draw_now_dim(st, sn);
         return;
     }
-
-    ui_fill(0, 0, WIN_W, 64, COL_BAR);
-    char idx_str[48] = "";
-    if (sn->valid && g_queue_n > 0) snprintf(idx_str, sizeof(idx_str), "正在播放  (%d / %d)", sn->track_idx + 1, g_queue_n);
-    else snprintf(idx_str, sizeof(idx_str), "正在播放");
-    ui_draw_text(F_S, idx_str, 24, 17, 360, ALIGN_LEFT, COL_WHITE);
-
-    if (g_queue && sn->valid && sn->track_idx >= 0 && sn->track_idx < g_queue_n) {
-        const char *u = g_queue[sn->track_idx].stream_url;
-        if (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0) {
-            int tw = ui_text_width(F_S, idx_str);
-            draw_badge(24 + tw + 14, 19, "本地", COL_BADGE, COL_ACCENT);
-        }
-    }
-    draw_status_right(st, NULL);
 
     SDL_Color accent = COL_ACCENT;
     SDL_Texture *cov = cover_get_tex(g_now_work.id, 1, &accent);
 
-    SDL_Color glow = { accent.r, accent.g, accent.b, 38 };
-    ui_fill_round(26, 76, 270, 270, 22, glow);
+    /* V2: Ambient blurred cover background with dark scrim for high legibility */
+    SDL_Texture *blur = cover_get_blur_tex(g_now_work.id);
+    if (blur) {
+        SDL_SetTextureAlphaMod(blur, 125);
+        SDL_Rect full = { 0, 0, WIN_W, WIN_H };
+        SDL_RenderCopy(ui_renderer(), blur, NULL, &full);
+        ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 10, 13, 21, 185 });
+    }
+
+    ui_fill(0, 0, WIN_W, 64, (SDL_Color){ 18, 22, 34, 220 });
+    char idx_str[48] = "";
+    if (sn->valid && g_queue_n > 0) snprintf(idx_str, sizeof(idx_str), "正在播放  (%d / %d)", sn->track_idx + 1, g_queue_n);
+    else snprintf(idx_str, sizeof(idx_str), "正在播放");
+    int hx = 24 + ui_draw_text(F_S, idx_str, 24, 17, 360, ALIGN_LEFT, COL_WHITE) + 12;
+
+    if (g_queue && sn->valid && sn->track_idx >= 0 && sn->track_idx < g_queue_n) {
+        const char *u = g_queue[sn->track_idx].stream_url;
+        if (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0) {
+            hx += draw_badge(hx, 19, "本地", COL_BADGE, COL_ACCENT) + 8;
+        }
+    }
+    RepeatMode rmode = engine_get_repeat();
+    if (rmode != REPEAT_NONE) {
+        hx += draw_badge(hx, 19, rmode == REPEAT_ONE ? "单曲" : "循环", COL_BLUE_BG, COL_BLUE) + 8;
+    }
+    (void)hx;
+    draw_status_right(st, NULL);
+
+    float vu_l = 0.0f, vu_r = 0.0f;
+    engine_get_vu(&vu_l, &vu_r);
+    int playing_now = (sn->valid && !sn->paused && !sn->buffering && !sn->ended);
+    float avg_vu = playing_now ? 0.5f * (vu_l + vu_r) : 0.0f;
+    int glow_spread = 46 + (int)(28.0f * avg_vu + 0.5f); /* Option B: 46px idle -> 74px peak */
+    float glow_int = playing_now ? 1.48f : 0.88f;
+
+    /* Audio-reactive gradient rounded edge glow around cover artwork */
+    ui_draw_cover_glow(36, 86, 250, 12, glow_spread, accent,
+                       playing_now ? vu_l : 0.0f, playing_now ? vu_r : 0.0f, glow_int);
 
     if (cov) {
         SDL_Rect dst = { 36, 86, 250, 250 };
@@ -2121,6 +3461,8 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     } else {
         ui_draw_placeholder(36, 86, 250, 1);
     }
+    ui_draw_cover_rim(36, 86, 250, 12, accent,
+                      playing_now ? vu_l : 0.0f, playing_now ? vu_r : 0.0f, glow_int);
 
     int rx = 312;
     int rw = WIN_W - rx - 32;
@@ -2141,46 +3483,93 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
         ui_draw_text(F_XS, "正在缓冲音频流...", rx, 302, rw, ALIGN_LEFT, accent);
     } else if (sn->ended) {
         ui_draw_text(F_XS, "播放结束", rx, 302, rw, ALIGN_LEFT, COL_GRAY);
+    } else if (g_lrc_offset_ms != 0) {
+        char off_s[48];
+        snprintf(off_s, sizeof(off_s), "字幕偏移 %+.1fs", (double)g_lrc_offset_ms / 1000.0);
+        ui_draw_text(F_XS, off_s, rx, 302, rw, ALIGN_LEFT, COL_DIM);
     }
 
-    /* Lyric box: centered & compact */
-    ui_fill_round(36, 358, WIN_W - 72, 236, 16, COL_PANEL);
-    ui_rect_outline(36, 358, WIN_W - 72, 236, 1, (SDL_Color){ 48, 56, 76, 255 });
+    /* Lyric box: translucent glass panel over ambient background */
+    ui_fill_round(36, 358, WIN_W - 72, 236, 16, (SDL_Color){ 16, 20, 31, 195 });
+    ui_round_outline(36, 358, WIN_W - 72, 236, 16, 1, (SDL_Color){ accent.r, accent.g, accent.b, 72 });
     draw_lyric_block(36, 358, WIN_W - 72, 236,
                      F_XS, F_L, 10, 128,
                      COL_DIM, COL_WHITE, COL_GRAY, COL_DIM, sn);
 
-    /* Progress bar */
+    /* Progress bar + V2 stereo VU bars + scrubber thumb & seek preview */
+    double disp_el = g_seek_pending ? g_seek_target : sn->elapsed;
     char t_cur[24], t_dur[24];
-    fmt_time(sn->elapsed, t_cur, sizeof(t_cur));
+    fmt_time(disp_el, t_cur, sizeof(t_cur));
     fmt_time(sn->dur, t_dur, sizeof(t_dur));
 
-    ui_draw_text(F_S, t_cur, 36, 616, 160, ALIGN_LEFT, COL_WHITE);
+    ui_draw_text(F_S, t_cur, 36, 616, 160, ALIGN_LEFT, g_seek_pending ? accent : COL_WHITE);
     ui_draw_text(F_S, sn->paused ? "已暂停" : (sn->buffering ? "缓冲中" : "播放中"),
-                 WIN_W / 2, 616, 200, ALIGN_CENTER, sn->paused ? COL_GRAY : accent);
+                 WIN_W / 2, 616, 140, ALIGN_CENTER, sn->paused ? COL_GRAY : accent);
     ui_draw_text(F_S, sn->dur > 0 ? t_dur : "--:--", WIN_W - 36, 616, 160, ALIGN_RIGHT, COL_WHITE);
 
-    int bar_x = 36, bar_y = 660, bar_w = WIN_W - 72, bar_h = 14;
-    ui_fill_round(bar_x, bar_y, bar_w, bar_h, 7, (SDL_Color){ 42, 48, 66, 255 });
-    double frac = (sn->dur > 0.0) ? (sn->elapsed / sn->dur) : 0.0;
+    draw_vu_bars(WIN_W / 2, 631, vu_l, vu_r, accent, playing_now);
+
+    int bar_x = 36, bar_y = 662, bar_w = WIN_W - 72, bar_h = 10;
+    ui_fill_round(bar_x, bar_y, bar_w, bar_h, 5, (SDL_Color){ 42, 48, 66, 220 });
+    double frac = (sn->dur > 0.0) ? (disp_el / sn->dur) : 0.0;
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
     int fw = (int)(bar_w * frac);
     if (fw > 0) {
-        if (fw < 14) fw = 14;
-        ui_fill_round(bar_x, bar_y, fw, bar_h, 7, accent);
+        if (fw < 10) fw = 10;
+        ui_fill_round(bar_x, bar_y, fw, bar_h, 5, accent);
     }
 
-    draw_footer("A 暂停/播  左右 ±10s  L1/R1 切轨  Start 暗屏专注  B 返回  Select 息屏");
+    /* Scrubber thumb */
+    int thumb_x = bar_x + fw;
+    if (thumb_x < bar_x + 8) thumb_x = bar_x + 8;
+    if (thumb_x > bar_x + bar_w - 8) thumb_x = bar_x + bar_w - 8;
+    int tr = g_seek_pending ? 11 : 8;
+    ui_fill_round(thumb_x - tr - 2, bar_y + bar_h / 2 - tr - 2, (tr + 2) * 2, (tr + 2) * 2, tr + 2,
+                  (SDL_Color){ accent.r, accent.g, accent.b, 90 });
+    ui_fill_round(thumb_x - tr, bar_y + bar_h / 2 - tr, tr * 2, tr * 2, tr, COL_WHITE);
+
+    if (g_seek_pending) {
+        char pbuf[48];
+        int ds = (int)(g_seek_delta_acc + (g_seek_delta_acc >= 0 ? 0.5 : -0.5));
+        snprintf(pbuf, sizeof(pbuf), "%s (%+ds)", t_cur, ds);
+        int pw = ui_text_width(F_XS, pbuf) + 22;
+        int px = thumb_x - pw / 2;
+        if (px < 24) px = 24;
+        if (px + pw > WIN_W - 24) px = WIN_W - 24 - pw;
+        ui_fill_round(px, bar_y - 38, pw, 28, 8, (SDL_Color){ 20, 26, 40, 240 });
+        ui_round_outline(px, bar_y - 38, pw, 28, 8, 1, accent);
+        ui_draw_text(F_XS, pbuf, px + pw / 2, bar_y - 35, pw - 8, ALIGN_CENTER, COL_WHITE);
+    }
+
+    /* Resume confirmation prompt banner (press A within 8s to jump) */
+    {
+        Uint32 now_ms = SDL_GetTicks();
+        if (g_resume_prompt_active && now_ms < g_resume_prompt_until) {
+            int rem_s = (int)((g_resume_prompt_until - now_ms + 999u) / 1000u);
+            char rtm[24], rmsg[96];
+            fmt_time(g_resume_prompt_sec, rtm, sizeof(rtm));
+            snprintf(rmsg, sizeof(rmsg), "上次听到 %s  ·  按 A 跳转续播 (%ds)", rtm, rem_s);
+            int bw = ui_text_width(F_S, rmsg) + 48;
+            if (bw > WIN_W - 96) bw = WIN_W - 96;
+            int bx = (WIN_W - bw) / 2;
+            int by = 548;
+            ui_fill_round(bx, by, bw, 42, 12, (SDL_Color){ 24, 42, 68, 242 });
+            ui_round_outline(bx, by, bw, 42, 12, 2, COL_BLUE);
+            ui_draw_text(F_S, rmsg, WIN_W / 2, by + 7, bw - 20, ALIGN_CENTER, COL_WHITE);
+        }
+    }
+
+    draw_footer("A 暂停  左右 ±10s  L1/R1 切轨  X 快捷控制  Start 暗屏  B 返回");
 }
 
 static void draw_menu_overlay(void) {
     ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 150 });
-    int mw = 500, mh = 454;
+    int mw = 580, mh = 574;
     int mx = (WIN_W - mw) / 2, my = (WIN_H - mh) / 2;
     ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
-    ui_rect_outline(mx, my, mw, mh, 2, COL_ACCENT);
-    ui_draw_text(F_M, "功能菜单", WIN_W / 2, my + 22, 300, ALIGN_CENTER, COL_WHITE);
+    ui_round_outline(mx, my, mw, mh, 16, 2, COL_ACCENT);
+    ui_draw_text(F_M, "功能菜单", WIN_W / 2, my + 18, 300, ALIGN_CENTER, COL_WHITE);
 
     char dl_item[64];
     if (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0) {
@@ -2192,28 +3581,77 @@ static void draw_menu_overlay(void) {
         snprintf(dl_item, sizeof(dl_item), "下载管理");
     }
 
+    char sleep_s[32], sleep_item[64];
+    format_sleep_status(sleep_s, sizeof(sleep_s), SDL_GetTicks());
+    snprintf(sleep_item, sizeof(sleep_item), "睡眠定时: %s", sleep_s);
+
+    char sleep_act_item[64];
+    snprintf(sleep_act_item, sizeof(sleep_act_item), "到时操作: %s", sleep_action_label(g_sleep_action));
+
+    char eco_item[80];
+    snprintf(eco_item, sizeof(eco_item), "息屏省电: %s", platform_eco_mode_label(platform_eco_get_mode()));
+
     char cpu_item[64];
-    snprintf(cpu_item, sizeof(cpu_item), "CPU: %s", platform_cpu_mode_label(platform_cpu_get_mode()));
+    snprintf(cpu_item, sizeof(cpu_item), "亮屏 CPU: %s", platform_cpu_mode_label(platform_cpu_get_mode()));
 
     const char *items[MENU_ITEMS] = {
+        sleep_item,
+        sleep_act_item,
         dl_item,
-        g_scr == SCR_NOW ? "返回作品列表" : "重新登录服务器",
         "刷新当前页面",
-        platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关",
+        g_offline_mode ? "离线模式: 开 (仅本地)" : "离线模式: 关",
+        g_scr == SCR_NOW ? "返回作品列表" : "重新登录服务器",
+        eco_item,
         cpu_item,
+        platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关",
         "退出 Kikoeru"
     };
     for (int i = 0; i < MENU_ITEMS; i++) {
-        int iy = my + 78 + i * 58;
+        int iy = my + 68 + i * 49;
         int sel = (i == g_menu_sel);
-        ui_fill_round(mx + 24, iy, mw - 48, 48, 10, sel ? COL_CARD_SEL : COL_CARD);
-        if (sel) ui_rect_outline(mx + 24, iy, mw - 48, 48, 2, COL_ACCENT);
-        int is_accent = ((i == 0 && (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0)) ||
-                         (i == 3 && platform_led_get_override()) ||
-                         (i == 4 && platform_cpu_get_mode() != CPU_MODE_DEFAULT));
+        draw_card_frame(mx + 24, iy, mw - 48, 42, 10, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
+        int is_accent = ((i == 0 && g_sleep_mode != SLEEP_OFF) ||
+                         (i == 1 && g_sleep_action == SLEEP_ACT_POWEROFF) ||
+                         (i == 2 && (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0)) ||
+                         (i == 4 && g_offline_mode) ||
+                         (i == 6 && platform_eco_get_mode() != ECO_MODE_OFF) ||
+                         (i == 7 && platform_cpu_get_mode() != CPU_MODE_DEFAULT) ||
+                         (i == 8 && platform_led_get_override()));
         SDL_Color tc = sel ? COL_WHITE : (is_accent ? COL_ACCENT : COL_GRAY);
-        ui_draw_text(F_S, items[i], WIN_W / 2, iy + 10, mw - 72, ALIGN_CENTER, tc);
+        ui_draw_text(F_S, items[i], WIN_W / 2, iy + 7, mw - 72, ALIGN_CENTER, tc);
     }
+}
+
+static void draw_qpick_overlay(const EngineSnap *sn) {
+    if (!g_queue || g_queue_n <= 0) return;
+    ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 170 });
+    int mw = 740, mh = 524;
+    int mx = (WIN_W - mw) / 2, my = (WIN_H - mh) / 2;
+    ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
+    ui_round_outline(mx, my, mw, mh, 16, 2, COL_ACCENT);
+
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "当前播放队列  (%d / %d)", g_qpick_sel + 1, g_queue_n);
+    ui_draw_text(F_M, hdr, WIN_W / 2, my + 20, mw - 48, ALIGN_CENTER, COL_WHITE);
+
+    const int vis = 7;
+    for (int r = 0; r < vis; r++) {
+        int i = g_qpick_scroll + r;
+        if (i >= g_queue_n) break;
+        int iy = my + 78 + r * 58;
+        int sel = (i == g_qpick_sel);
+        int playing = (sn && sn->valid && sn->track_idx == i);
+        draw_card_frame(mx + 24, iy, mw - 58, 48, 10, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
+
+        char dur[24];
+        fmt_time(g_queue[i].duration, dur, sizeof(dur));
+        ui_draw_text(F_XS, playing ? "♪" : "•", mx + 38, iy + 12, 24, ALIGN_LEFT, playing ? COL_ACCENT : COL_DIM);
+        ui_draw_text(F_S, g_queue[i].title, mx + 64, iy + 10, mw - 210, ALIGN_LEFT,
+                     playing ? COL_ACCENT : (sel ? COL_WHITE : COL_GRAY));
+        ui_draw_text(F_XS, dur, mx + mw - 46, iy + 13, 96, ALIGN_RIGHT, COL_DIM);
+    }
+    draw_scrollbar(mx + mw - 22, my + 78, 8, vis * 58 - 10, g_qpick_scroll, vis, g_queue_n, COL_ACCENT);
+    ui_draw_text(F_XS, "A 立即播放   B 返回", WIN_W / 2, my + mh - 34, mw - 48, ALIGN_CENTER, COL_DIM);
 }
 
 static void draw_modal_overlay(void) {
@@ -2225,7 +3663,7 @@ static void draw_modal_overlay(void) {
     int my = (WIN_H - mh) / 2;
 
     ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
-    ui_rect_outline(mx, my, mw, mh, 2, COL_ACCENT);
+    ui_round_outline(mx, my, mw, mh, 16, 2, COL_ACCENT);
     ui_draw_text(F_M, g_modal_title, WIN_W / 2, my + 20, mw - 48, ALIGN_CENTER, COL_WHITE);
     ui_draw_text_wrap_align(F_XS, g_modal_sub, mx + 28, my + 64, mw - 56, 54, ALIGN_CENTER, COL_GRAY);
 
@@ -2236,8 +3674,7 @@ static void draw_modal_overlay(void) {
         SDL_Color bg = sel ? (g_modal_danger[i] ? COL_ERR_BG : COL_CARD_SEL) : COL_CARD;
         SDL_Color bd = g_modal_danger[i] ? COL_ERR : COL_ACCENT;
         SDL_Color fg = g_modal_danger[i] ? (sel ? COL_WHITE : COL_ERR) : (sel ? COL_WHITE : COL_GRAY);
-        ui_fill_round(mx + 28, iy, mw - 56, 46, 10, bg);
-        if (sel) ui_rect_outline(mx + 28, iy, mw - 56, 46, 2, bd);
+        draw_card_frame(mx + 28, iy, mw - 56, 46, 10, sel, bg, bd);
         ui_draw_text(F_S, g_modal_labels[i], WIN_W / 2, iy + 9, mw - 80, ALIGN_CENTER, fg);
     }
 }
@@ -2249,7 +3686,7 @@ static void draw_toast_overlay(void) {
     if (tw > WIN_W - 80) tw = WIN_W - 80;
     int tx = (WIN_W - tw) / 2;
     ui_fill_round(tx, WIN_H - 110, tw, 46, 12, (SDL_Color){ 20, 24, 34, 235 });
-    ui_rect_outline(tx, WIN_H - 110, tw, 46, 1, COL_ACCENT);
+    ui_round_outline(tx, WIN_H - 110, tw, 46, 12, 1, COL_ACCENT);
     ui_draw_text(F_S, g_toast, WIN_W / 2, WIN_H - 99, tw - 24, ALIGN_CENTER, COL_WHITE);
 }
 
@@ -2274,6 +3711,7 @@ int main(int argc, char **argv) {
     signal(SIGABRT, crash_handler);
     signal(SIGBUS, crash_handler);
     signal(SIGFPE, crash_handler);
+    srand((unsigned int)(time(NULL) ^ ((unsigned int)getpid() << 8)));
 
     platform_load_buttons("buttons.ini");
 
@@ -2292,6 +3730,7 @@ int main(int argc, char **argv) {
     platform_led_init();
     platform_cpu_init();
     settings_load();
+    resume_load();
 
     if (engine_init() != 0) {
         fprintf(stderr, "engine_init failed\n");
@@ -2302,17 +3741,35 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    pthread_create(&g_cover_thr, NULL, cover_thread_fn, NULL);
+    for (int i = 0; i < COVER_WORKERS; i++) {
+        pthread_create(&g_cover_thr[i], NULL, cover_thread_fn, NULL);
+    }
     pthread_create(&g_api_thr, NULL, api_thread_fn, NULL);
 
-    api_post_login_works(TAB_LATEST, g_page);
+    if (!platform_wifi_is_connected()) {
+        g_startup_first_fetch = 0;
+        set_offline_mode(1, "未检测到 WiFi，已自动进入离线模式");
+    } else {
+        api_post_login_works(TAB_LATEST, g_page);
+    }
 
     PlatformStatus pst = {0};
+    PlatformStatus prev_pst = { -99, -1, -1, -1, "" };
     int held_dir = -1;
     Uint32 next_repeat = 0;
     Uint32 next_dl_poll = 0;
+    uint32_t last_cover_gen = 0;
+    int prev_screen_off = 0;
+    int prev_toast_vis = 0;
+    int prev_snap_sec = -1;
+    int prev_lrc_idx = -2;
+    int prev_snap_state = -1;
+    int prev_snap_tidx = -1;
+    int prev_snap_wid = -1;
+    int prev_snap_err = 0;
 
     while (!g_want_quit) {
+        Uint32 frame_start = SDL_GetTicks();
         cover_drain_dead_textures();
 
         SDL_Event ev;
@@ -2323,10 +3780,12 @@ int main(int argc, char **argv) {
                 g_want_quit = 1;
             } else if (ie.kind == INPUT_PRESS) {
                 handle_press(ie.btn);
+                g_ui_dirty = 1;
             } else if (ie.kind == INPUT_DIR_PRESS) {
                 handle_dir(ie.btn);
                 held_dir = ie.btn;
                 next_repeat = SDL_GetTicks() + 340;
+                g_ui_dirty = 1;
             } else if (ie.kind == INPUT_DIR_RELEASE) {
                 if (held_dir == ie.btn) held_dir = -1;
             }
@@ -2336,32 +3795,56 @@ int main(int argc, char **argv) {
         if (held_dir >= 0 && !platform_is_screen_off() && !platform_is_dim_mode() && now >= next_repeat) {
             handle_dir(held_dir);
             next_repeat = now + 90;
+            g_ui_dirty = 1;
+        }
+
+        /* P6: Commit debounced seek once 300ms after last seek input */
+        if (g_seek_pending && now >= g_seek_commit_ms) {
+            double tgt = g_seek_target;
+            g_seek_pending = 0;
+            g_seek_delta_acc = 0.0;
+            engine_seek_to(tgt);
+            g_ui_dirty = 1;
         }
 
         /* Poll async API results */
         pthread_mutex_lock(&g_amu);
         if (g_works_ready) {
             g_works_ready = 0;
+            g_ui_dirty = 1;
             kikoeru_work_page_free(&g_works);
             g_works = g_res_works;
             memset(&g_res_works, 0, sizeof(g_res_works));
-            g_works_sel = 0;
-            g_works_scroll = 0;
+            if (g_works_nav_tail && g_works.count > 0) {
+                g_works_sel = g_works.count - 1;
+                g_works_scroll = g_works.count > 4 ? g_works.count - 4 : 0;
+            } else {
+                g_works_sel = 0;
+                g_works_scroll = 0;
+            }
+            g_works_nav_tail = 0;
             if (g_works_rc != 0) {
+                g_net_fail_streak++;
                 snprintf(g_works_err, sizeof(g_works_err), "%s",
                          g_res_works_err[0] ? g_res_works_err : "请求作品列表失败");
-                if (g_startup_first_fetch) {
+                if (!g_offline_mode && (g_net_fail_streak >= 3 || !platform_wifi_is_connected())) {
+                    g_startup_first_fetch = 0;
+                    set_offline_mode(1, !platform_wifi_is_connected()
+                                     ? "无活动 WiFi，已自动转入离线模式"
+                                     : "多次连接服务器失败，已转入离线模式");
+                } else if (g_startup_first_fetch) {
                     g_startup_first_fetch = 0;
                     if (g_local_count > 0) {
                         g_tab = UI_TAB_LOCAL;
                         for (int i = 0; i < g_local_count && i < 6; i++) {
                             cover_enqueue(g_local_works[i].work.id, 0);
                         }
-                        show_toast("离线模式：已切换到本地已下载");
+                        show_toast("连接失败，已切换到本地已下载");
                     }
                 }
             } else {
                 g_logged_in = 1;
+                g_net_fail_streak = 0;
                 g_startup_first_fetch = 0;
                 g_works_err[0] = '\0';
                 for (int i = 0; i < g_works.count && i < 6; i++) {
@@ -2371,17 +3854,41 @@ int main(int argc, char **argv) {
         }
         if (g_tracks_ready) {
             g_tracks_ready = 0;
+            g_ui_dirty = 1;
             if (!g_tracks_local_mode) {
-                kikoeru_track_tree_free(&g_tree);
-                g_tree = g_res_tracks;
-                memset(&g_res_tracks, 0, sizeof(g_res_tracks));
-                g_stack_depth = 0;
-                g_cur_parent = -1;
-                rebuild_track_display();
-                if (g_tracks_rc != 0) {
-                    snprintf(g_tracks_err, sizeof(g_tracks_err), "%s",
-                             g_res_tracks_err[0] ? g_res_tracks_err : "加载目录失败");
+                if (g_tracks_rc != 0 && g_browse_work.id > 0) {
+                    TrackTree loc_tt = {0};
+                    if (dl_load_local_tree(g_browse_work.id, &loc_tt) == 0 && loc_tt.count > 0) {
+                        kikoeru_track_tree_free(&g_res_tracks);
+                        kikoeru_track_tree_free(&g_tree);
+                        g_tree = loc_tt;
+                        annotate_tree_resume_marks(&g_tree);
+                        g_tracks_local_mode = 1;
+                        g_stack_depth = 0;
+                        g_cur_parent = -1;
+                        rebuild_track_display();
+                        g_tracks_err[0] = '\0';
+                        show_toast("网络异常，已切换为本地缓存");
+                    } else {
+                        kikoeru_track_tree_free(&loc_tt);
+                        kikoeru_track_tree_free(&g_tree);
+                        g_tree = g_res_tracks;
+                        memset(&g_res_tracks, 0, sizeof(g_res_tracks));
+                        g_stack_depth = 0;
+                        g_cur_parent = -1;
+                        rebuild_track_display();
+                        snprintf(g_tracks_err, sizeof(g_tracks_err), "%s",
+                                 g_res_tracks_err[0] ? g_res_tracks_err : "加载目录失败");
+                    }
                 } else {
+                    kikoeru_track_tree_free(&g_tree);
+                    g_tree = g_res_tracks;
+                    memset(&g_res_tracks, 0, sizeof(g_res_tracks));
+                    dl_annotate_tree_local_status(&g_tree);
+                    annotate_tree_resume_marks(&g_tree);
+                    g_stack_depth = 0;
+                    g_cur_parent = -1;
+                    rebuild_track_display();
                     g_tracks_err[0] = '\0';
                 }
             } else {
@@ -2390,6 +3897,7 @@ int main(int argc, char **argv) {
         }
         if (g_lrc_ready) {
             g_lrc_ready = 0;
+            g_ui_dirty = 1;
             kikoeru_lyric_list_free(&g_now_lrc);
             g_now_lrc = g_res_lrc;
             memset(&g_res_lrc, 0, sizeof(g_res_lrc));
@@ -2398,11 +3906,22 @@ int main(int argc, char **argv) {
         }
         pthread_mutex_unlock(&g_amu);
 
+        /* Cover decode completion check */
+        uint32_t cur_cov_gen = g_cover_gen;
+        if (cur_cov_gen != last_cover_gen) {
+            last_cover_gen = cur_cov_gen;
+            g_ui_dirty = 1;
+        }
+
         /* Poll local download manager updates */
         uint32_t cur_dl_gen = dl_index_generation();
         if (cur_dl_gen != g_last_dl_gen) {
             g_last_dl_gen = cur_dl_gen;
+            g_ui_dirty = 1;
             refresh_local_cache();
+            if (!g_tracks_local_mode && g_tree.count > 0) {
+                dl_annotate_tree_local_status(&g_tree);
+            }
             cover_invalidate_failed();
             if (g_tab == UI_TAB_LOCAL) {
                 for (int i = 0; i < g_local_count && i < 6; i++) {
@@ -2416,14 +3935,29 @@ int main(int argc, char **argv) {
                 if (g_scr == SCR_DL_QUEUE) {
                     g_dl_job_n = dl_get_jobs(g_dl_jobs, DL_QUEUE_MAX);
                 }
+                if (g_dl_stats.has_active || g_scr == SCR_DL_QUEUE) {
+                    g_ui_dirty = 1;
+                }
             }
         }
 
+        engine_tick(now);
+
         EngineSnap sn;
         engine_snapshot(&sn);
+        sleep_timer_tick(&sn, now);
+        Uint32 save_iv = platform_is_screen_off() ? 300000u : 30000u;
+        if (sn.valid && !sn.paused && (now - g_last_resume_save_ms) >= save_iv) {
+            g_last_resume_save_ms = now;
+            resume_capture_current(1);
+        }
         if (sn.valid && (sn.work_id != g_last_snap_wid || sn.api_track_index != g_last_snap_tidx)) {
             g_last_snap_wid = sn.work_id;
             g_last_snap_tidx = sn.api_track_index;
+            g_ui_dirty = 1;
+            if (!(g_resume_prompt_active && now < g_resume_prompt_until)) {
+                sync_history_current(&sn);
+            }
             if (sn.work_id != g_now_lrc_wid || sn.api_track_index != g_now_lrc_tidx) {
                 kikoeru_lyric_list_free(&g_now_lrc);
                 LyricList local_ll = {0};
@@ -2441,6 +3975,50 @@ int main(int argc, char **argv) {
         }
 
         platform_poll_status(&pst);
+        if (pst.bat_pct != prev_pst.bat_pct || pst.charging != prev_pst.charging ||
+            pst.wifi_up != prev_pst.wifi_up || strcmp(pst.clock_str, prev_pst.clock_str) != 0) {
+            prev_pst = pst;
+            g_ui_dirty = 1;
+        }
+
+        int toast_vis = (g_toast[0] && now < g_toast_until) ? 1 : 0;
+        if (toast_vis != prev_toast_vis) {
+            prev_toast_vis = toast_vis;
+            g_ui_dirty = 1;
+        }
+
+        static int prev_rp_rem = -1;
+        int rp_rem = -1;
+        if (g_resume_prompt_active) {
+            if (now >= g_resume_prompt_until) {
+                g_resume_prompt_active = 0;
+                g_ui_dirty = 1;
+            } else {
+                rp_rem = (int)((g_resume_prompt_until - now + 999u) / 1000u);
+            }
+        }
+        if (rp_rem != prev_rp_rem) {
+            prev_rp_rem = rp_rem;
+            g_ui_dirty = 1;
+        }
+
+        int snap_state = (sn.valid ? 1 : 0) | (sn.paused ? 2 : 0) | (sn.buffering ? 4 : 0) | (sn.ended ? 8 : 0);
+        int snap_sec = sn.valid ? (int)sn.elapsed : -1;
+        int snap_err = (sn.error[0] != '\0');
+        int cur_lrc_idx = (g_scr == SCR_NOW && sn.valid && g_now_lrc.count > 0)
+                          ? find_lrc_index(&g_now_lrc, (int)((g_seek_pending ? g_seek_target : sn.elapsed) * 1000.0) + g_lrc_offset_ms) : -2;
+        if (snap_state != prev_snap_state || snap_err != prev_snap_err ||
+            sn.track_idx != prev_snap_tidx || sn.work_id != prev_snap_wid ||
+            (sn.valid && snap_sec != prev_snap_sec) ||
+            (g_scr == SCR_NOW && cur_lrc_idx != prev_lrc_idx)) {
+            prev_snap_state = snap_state;
+            prev_snap_err = snap_err;
+            prev_snap_tidx = sn.track_idx;
+            prev_snap_wid = sn.work_id;
+            prev_snap_sec = snap_sec;
+            prev_lrc_idx = cur_lrc_idx;
+            g_ui_dirty = 1;
+        }
 
         /* Smooth LED accent toward playing work cover (or selection in works list) */
         SDL_Color tgt_acc = COL_ACCENT;
@@ -2463,37 +4041,85 @@ int main(int argc, char **argv) {
             255
         };
 
+        int is_playing = (sn.valid && !sn.paused && !sn.buffering && !sn.ended);
+        int screen_off = platform_is_screen_off();
+        int low_power_dim = (screen_off || platform_is_dim_mode());
+        int led_active_off = (platform_led_get_override() && platform_eco_get_mode() != ECO_MODE_EXTREME);
+        engine_set_vu_enabled(!screen_off || led_active_off);
+
         float vu_l = 0.0f, vu_r = 0.0f;
         engine_get_vu(&vu_l, &vu_r);
-        int is_playing = (sn.valid && !sn.paused && !sn.buffering && !sn.ended);
-        int low_power_dim = (platform_is_screen_off() || platform_is_dim_mode());
         platform_led_update(smooth_acc, vu_l, vu_r, is_playing, low_power_dim, pst.bat_pct, pst.charging);
 
-        if (platform_is_screen_off()) {
-            SDL_Delay(40);
+        if (screen_off) {
+            prev_screen_off = 1;
+            int off_wait = (is_playing && led_active_off) ? 45 : 500;
+            SDL_WaitEventTimeout(NULL, off_wait);
             continue;
         }
+        if (prev_screen_off) {
+            prev_screen_off = 0;
+            g_ui_dirty = 1;
+            if (sn.valid && !sn.paused) {
+                g_last_resume_save_ms = now;
+                resume_capture_current(1);
+            }
+        }
 
-        SDL_Renderer *ren = ui_renderer();
-        SDL_Color bg = (g_scr == SCR_NOW && platform_is_dim_mode()) ? COL_BG_DIM : COL_BG;
-        SDL_SetRenderDrawColor(ren, bg.r, bg.g, bg.b, 255);
-        SDL_RenderClear(ren);
+        /* Smooth animations: VU bars & audio-reactive cover glow (~20Hz normal, ~8Hz dim) & marquee (~30Hz) */
+        static Uint32 last_anim_ms = 0;
+        if (!g_menu_open && !g_modal_open && !g_qpick_open) {
+            if (g_scr == SCR_NOW && is_playing) {
+                Uint32 anim_step = low_power_dim ? 120u : 50u;
+                if ((now - last_anim_ms) >= anim_step) {
+                    last_anim_ms = now;
+                    g_ui_dirty = 1;
+                }
+            } else if (!low_power_dim && g_scr == SCR_TRACKS && g_marquee_active && (now - last_anim_ms) >= 33u) {
+                last_anim_ms = now;
+                g_ui_dirty = 1;
+            }
+        }
 
-        if (g_scr == SCR_WORKS)         draw_works(&pst, &sn);
-        else if (g_scr == SCR_TRACKS)    draw_tracks(&pst, &sn);
-        else if (g_scr == SCR_DL_QUEUE)  draw_dl_queue(&pst);
-        else                             draw_now(&pst, &sn);
+        if (g_ui_dirty) {
+            g_ui_dirty = 0;
+            g_marquee_active = 0;
+            SDL_Renderer *ren = ui_renderer();
+            SDL_Color bg = (g_scr == SCR_NOW && platform_is_dim_mode()) ? COL_BG_DIM : COL_BG;
+            SDL_SetRenderDrawColor(ren, bg.r, bg.g, bg.b, 255);
+            SDL_RenderClear(ren);
 
-        if (g_menu_open) draw_menu_overlay();
-        if (g_modal_open) draw_modal_overlay();
-        draw_toast_overlay();
+            if (g_scr == SCR_WORKS)         draw_works(&pst, &sn);
+            else if (g_scr == SCR_TRACKS)    draw_tracks(&pst, &sn);
+            else if (g_scr == SCR_DL_QUEUE)  draw_dl_queue(&pst);
+            else                             draw_now(&pst, &sn);
 
-        SDL_RenderPresent(ren);
-        SDL_Delay(16);
+            if (g_menu_open) draw_menu_overlay();
+            if (g_modal_open) draw_modal_overlay();
+            if (g_qpick_open) draw_qpick_overlay(&sn);
+            draw_toast_overlay();
+
+            SDL_RenderPresent(ren);
+
+            /* Avoid double-sleeping when hardware VSync already paced Present */
+            Uint32 elapsed_ms = SDL_GetTicks() - frame_start;
+            if (elapsed_ms < 14u) {
+                SDL_WaitEventTimeout(NULL, (int)(16u - elapsed_ms));
+            }
+        } else {
+            int wait_ms = 60;
+            if (held_dir >= 0 || g_seek_pending) wait_ms = 16;
+            else if (g_scr == SCR_TRACKS && g_marquee_active) wait_ms = 28;
+            else if (is_playing) wait_ms = low_power_dim ? 65 : 35;
+            else if (g_dl_stats.has_active) wait_ms = 80;
+            SDL_WaitEventTimeout(NULL, wait_ms);
+        }
     }
 
+    resume_capture_current(1);
     platform_restore_brightness();
     platform_cpu_shutdown();
+    platform_wifi_shutdown();
     platform_led_shutdown();
 
     engine_shutdown();
@@ -2516,5 +4142,8 @@ int main(int argc, char **argv) {
     free(g_queue);
 
     ui_shutdown();
+    if (g_want_poweroff) {
+        platform_poweroff();
+    }
     return 0;
 }

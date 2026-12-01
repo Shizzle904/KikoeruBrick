@@ -158,6 +158,10 @@ static void capture_saved_brightness(void) {
     }
 }
 
+/* Forward declarations for screen-off eco hooks */
+static void eco_apply_screen_off(void);
+static void eco_restore_screen_on(void);
+
 void platform_screen_off(SDL_Renderer *ren) {
     if (g_screen_off) return;
     if (!g_dim_mode) capture_saved_brightness();
@@ -173,10 +177,12 @@ void platform_screen_off(SDL_Renderer *ren) {
         bl_write(0);
     }
     panel_power(0);
+    eco_apply_screen_off();
 }
 
 void platform_screen_wake(void) {
     if (!g_screen_off) return;
+    eco_restore_screen_on();
     g_screen_off = 0;
     panel_power(1);
     int target = g_dim_mode ? dim_brightness : (bl_saved > 0 ? bl_saved : bl_default);
@@ -426,7 +432,8 @@ void platform_poll_status(PlatformStatus *st) {
     if (!st) return;
 
     Uint32 now = SDL_GetTicks();
-    if (!inited || (now - last_poll) >= 3000u) {
+    Uint32 poll_iv = g_screen_off ? 15000u : 3000u;
+    if (!inited || (now - last_poll) >= poll_iv) {
         inited = 1;
         last_poll = now;
         bat_update(&cached.bat_pct, &cached.charging);
@@ -604,6 +611,7 @@ static int    led_mode = 0; /* 0 = stock, 1 = active frame/sync, 2 = forced off 
 static int    led_has_frame = -1;
 static char   led_last_frame[256] = "";
 static Uint32 led_last_ms = 0;
+static Uint32 led_last_drift_ms = 0;
 
 static void led_put(const char *path, const char *val) {
     FILE *f = fopen(path, "w");
@@ -760,10 +768,9 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
         return;
     }
 
-    if (!led_override) {
+    if (!led_override || (g_screen_off && platform_eco_get_mode() == ECO_MODE_EXTREME)) {
         if (led_mode != 2) {
             led_mode = 2;
-            fprintf(stderr, "[LED] mode -> off (override=0)\n");
             led_write_all_off();
         }
         return;
@@ -777,7 +784,8 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
         fprintf(stderr, "[LED] mode -> active (has_frame=%d)\n", led_has_frame);
     }
 
-    if (led_last_ms && (now - led_last_ms) < 70u) return;
+    Uint32 min_interval = (low_power_dim && !playing) ? 250u : 70u;
+    if (led_last_ms && (now - led_last_ms) < min_interval) return;
     led_last_ms = now;
 
     if (vu_l < 0.0f) vu_l = 0.0f; else if (vu_l > 1.0f) vu_l = 1.0f;
@@ -807,16 +815,19 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
     fmt_scaled_rgb(accent, sr * 0.7f + sl * 0.3f, low_power_dim, hmr);
 
     if (led_has_frame > 0) {
-        /* Self-heal if an external daemon re-enabled led_anim effects/anim_frames or disabled LEDs */
-        char fx_en[8] = "", anim_en[8] = "", led_en[8] = "";
-        int drifted = 0;
-        if (sysread("/sys/class/led_anim/effect_enable", fx_en, sizeof(fx_en)) && fx_en[0] != '0') drifted = 1;
-        if (sysread("/sys/class/led_anim/anim_frames_enable", anim_en, sizeof(anim_en)) && anim_en[0] != '0') drifted = 1;
-        if (sysread("/sys/class/led_anim/enable", led_en, sizeof(led_en)) && led_en[0] != '1') drifted = 1;
-        if (drifted) {
-            led_ensure_scales();
-            led_disable_effects();
-            led_last_frame[0] = '\0';
+        /* Self-heal periodically (every 2s) if an external daemon re-enabled led_anim effects */
+        if (!led_last_drift_ms || (now - led_last_drift_ms) >= 2000u) {
+            led_last_drift_ms = now;
+            char fx_en[8] = "", anim_en[8] = "", led_en[8] = "";
+            int drifted = 0;
+            if (sysread("/sys/class/led_anim/effect_enable", fx_en, sizeof(fx_en)) && fx_en[0] != '0') drifted = 1;
+            if (sysread("/sys/class/led_anim/anim_frames_enable", anim_en, sizeof(anim_en)) && anim_en[0] != '0') drifted = 1;
+            if (sysread("/sys/class/led_anim/enable", led_en, sizeof(led_en)) && led_en[0] != '1') drifted = 1;
+            if (drifted) {
+                led_ensure_scales();
+                led_disable_effects();
+                led_last_frame[0] = '\0';
+            }
         }
         /* Trimui Brick 14 LEDs + 9 trailing slots (23 total):
          * 0..3 top-left (L), 4..7 top-right (R), 8=F2 (R), 9=F1 (L),
@@ -1027,6 +1038,7 @@ void platform_cpu_init(void) {
 }
 
 void platform_cpu_shutdown(void) {
+    eco_restore_screen_on();
     if (!cpu_inited) return;
     if (cpu_mode != CPU_MODE_DEFAULT) {
         if (cpu_saved_min > 0 && cpu_saved_max > 0) {
@@ -1093,4 +1105,135 @@ const char *platform_cpu_mode_label(CpuMode mode) {
 
 int platform_cpu_applied_mhz(void) {
     return (cpu_applied_khz > 0) ? (cpu_applied_khz / 1000) : 0;
+}
+
+/* ============================ Screen-off Eco Mode (DVFS + Hotplug) ============================ */
+static EcoMode eco_mode = ECO_MODE_BALANCED;
+static int     eco_active = 0;
+
+static void cpu_set_online_cores(int count) {
+    if (count < 1) count = 1;
+    if (count > 4) count = 4;
+    for (int i = 1; i < 4; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/online", i);
+        cpu_write_str(p, (i < count) ? "1" : "0");
+    }
+}
+
+static void eco_apply_screen_off(void) {
+    if (eco_mode == ECO_MODE_OFF) return;
+    if (!cpu_inited) platform_cpu_init();
+    eco_active = 1;
+
+    int min_khz = (cpu_navail > 0) ? cpu_avail[0] : 408000;
+    int max_khz = 600000;
+    int cores = 4;
+    const char *gov = cpu_pick_gov(0);
+
+    if (eco_mode == ECO_MODE_LIGHT) {
+        max_khz = cpu_pick_nearest_freq(816000);
+        cores = 4;
+    } else if (eco_mode == ECO_MODE_BALANCED) {
+        max_khz = cpu_pick_nearest_freq(600000);
+        cores = 3;
+    } else if (eco_mode == ECO_MODE_EXTREME) {
+        max_khz = cpu_pick_nearest_freq(408000);
+        cores = 2;
+        if (cpu_gov_supported("powersave")) gov = "powersave";
+    }
+
+    cpu_write_gov(gov);
+    cpu_write_freq_range(min_khz, max_khz);
+    cpu_set_online_cores(cores);
+    fprintf(stderr, "[ECO] screen-off applied: mode=%d max=%dkHz cores=%d gov=%s\n",
+            (int)eco_mode, max_khz, cores, gov ? gov : "");
+}
+
+static void eco_restore_screen_on(void) {
+    if (!eco_active) return;
+    eco_active = 0;
+    cpu_set_online_cores(4);
+    platform_cpu_set_mode(cpu_mode);
+    fprintf(stderr, "[ECO] screen-on restored: 4 cores, cpu_mode=%d\n", (int)cpu_mode);
+}
+
+void platform_eco_set_mode(EcoMode mode) {
+    if ((int)mode < 0 || mode >= ECO_MODE_COUNT) mode = ECO_MODE_BALANCED;
+    eco_mode = mode;
+    if (g_screen_off) {
+        if (eco_mode == ECO_MODE_OFF) eco_restore_screen_on();
+        else eco_apply_screen_off();
+    }
+}
+
+EcoMode platform_eco_get_mode(void) {
+    return eco_mode;
+}
+
+const char *platform_eco_mode_label(EcoMode mode) {
+    switch (mode) {
+    case ECO_MODE_OFF:      return "关闭";
+    case ECO_MODE_LIGHT:    return "轻度 (816M·4核)";
+    case ECO_MODE_BALANCED: return "均衡 (600M·3核)";
+    case ECO_MODE_EXTREME:  return "极致 (408M·双核·关灯)";
+    default:                return "均衡 (600M·3核)";
+    }
+}
+
+/* ============================ WiFi Offline & Clean Poweroff ============================ */
+static int g_wifi_blocked_by_us = 0;
+
+int platform_wifi_is_connected(void) {
+    return radio_wifi_up();
+}
+
+static int rfkill_write_wlan_soft(int block) {
+    for (int i = 0; i < 8; i++) {
+        char tp[64], tbuf[32] = "";
+        snprintf(tp, sizeof(tp), "/sys/class/rfkill/rfkill%d/type", i);
+        if (!sysread(tp, tbuf, sizeof(tbuf))) continue;
+        if (strncmp(tbuf, "wlan", 4) == 0) {
+            char sp[64];
+            snprintf(sp, sizeof(sp), "/sys/class/rfkill/rfkill%d/soft", i);
+            FILE *f = fopen(sp, "w");
+            if (f) {
+                fputs(block ? "1\n" : "0\n", f);
+                fclose(f);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+void platform_wifi_set_blocked(int blocked) {
+    int want = (blocked != 0);
+    if (want == g_wifi_blocked_by_us) return;
+    if (rfkill_write_wlan_soft(want)) {
+        g_wifi_blocked_by_us = want;
+        if (want) {
+            FILE *f = fopen("/tmp/kikoeru_wifi_blocked", "w");
+            if (f) { fputs("1\n", f); fclose(f); }
+        } else {
+            unlink("/tmp/kikoeru_wifi_blocked");
+        }
+        fprintf(stderr, "[WIFI] rfkill wlan soft=%d\n", want);
+    }
+}
+
+int platform_wifi_is_blocked(void) {
+    return g_wifi_blocked_by_us;
+}
+
+void platform_wifi_shutdown(void) {
+    if (g_wifi_blocked_by_us) {
+        platform_wifi_set_blocked(0);
+    }
+}
+
+void platform_poweroff(void) {
+    if (system("sync") != 0) {}
+    execl("/sbin/poweroff", "poweroff", (char *)NULL);
+    execl("/usr/sbin/poweroff", "poweroff", (char *)NULL);
 }
