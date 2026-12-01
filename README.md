@@ -6,9 +6,13 @@
 
 ## 📸 界面预览
 
-| 作品浏览 | 播放与同步字幕 |
+| 作品浏览（破框封面 & 主题色光效） | 正在播放（氛围模糊背景 & 声动光效 / 双语字幕） |
 | :---: | :---: |
-| ![作品浏览](docs/preview_works.png) | ![播放与同步字幕](docs/preview_now.png) |
+| ![作品浏览](docs/preview_works.png) | ![正在播放](docs/preview_now.png) |
+
+| 主功能菜单 (`MENU`) | 播放快捷控制 (`X`) |
+| :---: | :---: |
+| ![主功能菜单](docs/preview_menu.png) | ![播放快捷控制](docs/preview_quick.png) |
 
 ---
 
