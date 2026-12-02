@@ -55,6 +55,9 @@ if [ -f /tmp/kikoeru_wifi_blocked ]; then
     rfkill unblock wifi 2>/dev/null || true
     rm -f /tmp/kikoeru_wifi_blocked
 fi
+if [ -f /tmp/kikoeru_keep_awake ]; then
+    rm -f /tmp/stay_awake /tmp/stay_alive /tmp/kikoeru_keep_awake
+fi
 killall -CONT cpumax_boot.sh 2>/dev/null || true
 killall -CONT led_daemon.sh 2>/dev/null || true
 exit $RC

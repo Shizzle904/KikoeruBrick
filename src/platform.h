@@ -102,4 +102,16 @@ int         platform_wifi_is_blocked(void);
 void        platform_wifi_shutdown(void);
 void        platform_poweroff(void);
 
+/* Keep-awake (prevent Stock OS S3 suspend) & exclusive power-button interception */
+typedef enum {
+    PWRKEY_NONE = 0,
+    PWRKEY_SHORT_PRESS,   /* Short press (< 1.5s): toggle safe screen-off / wake */
+    PWRKEY_LONG_PRESS     /* Long press (>= 1.5s): prompt confirm poweroff modal */
+} PowerKeyEvent;
+
+void          platform_keep_awake_set(int enabled);
+int           platform_keep_awake_get(void);
+void          platform_keep_awake_shutdown(void);
+PowerKeyEvent platform_powerkey_poll(unsigned int now_ms);
+
 #endif

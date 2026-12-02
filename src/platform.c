@@ -4,8 +4,10 @@
 
 #include "platform.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <linux/input.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1236,4 +1238,130 @@ void platform_poweroff(void) {
     if (system("sync") != 0) {}
     execl("/sbin/poweroff", "poweroff", (char *)NULL);
     execl("/usr/sbin/poweroff", "poweroff", (char *)NULL);
+}
+
+/* ============================ Keep-Awake & Power Key Grab ============================ */
+#define STAY_AWAKE_FILE   "/tmp/stay_awake"
+#define STAY_ALIVE_FILE   "/tmp/stay_alive"
+#define KEEP_AWAKE_MARKER "/tmp/kikoeru_keep_awake"
+
+static int          g_keep_awake = 0;
+static int          g_stay_awake_owned = 0;
+static int          g_stay_alive_owned = 0;
+static int          g_pwr_fd = -1;
+static int          g_pwr_down = 0;
+static unsigned int g_pwr_down_ms = 0;
+static int          g_pwr_long_fired = 0;
+
+static int open_powerkey_evdev(void) {
+    for (int i = 0; i < 8; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[128] = "";
+        if (ioctl(fd, EVIOCGNAME(sizeof(name)), name) >= 0) {
+            if (strstr(name, "pek") || strstr(name, "power") || strstr(name, "Power")) {
+                if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+                    /* Drain any stale queued events */
+                    struct input_event ev;
+                    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+                    fprintf(stderr, "[PWRKEY] grabbed %s (%s)\n", path, name);
+                    return fd;
+                }
+            }
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static int touch_file_if_absent(const char *path) {
+    if (access(path, F_OK) == 0) return 0; /* already existed, not owned by us */
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        close(fd);
+        return 1;
+    }
+    return 0;
+}
+
+void platform_keep_awake_set(int enabled) {
+    int want = (enabled != 0);
+    if (want == g_keep_awake) return;
+
+    if (want) {
+        g_stay_awake_owned = touch_file_if_absent(STAY_AWAKE_FILE);
+        g_stay_alive_owned = touch_file_if_absent(STAY_ALIVE_FILE);
+        if (g_stay_awake_owned || g_stay_alive_owned) {
+            int mfd = open(KEEP_AWAKE_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (mfd >= 0) close(mfd);
+        }
+        g_pwr_fd = open_powerkey_evdev();
+        g_pwr_down = 0;
+        g_pwr_down_ms = 0;
+        g_pwr_long_fired = 0;
+        g_keep_awake = 1;
+        fprintf(stderr, "[KEEP_AWAKE] enabled (pwr_fd=%d)\n", g_pwr_fd);
+    } else {
+        if (g_pwr_fd >= 0) {
+            ioctl(g_pwr_fd, EVIOCGRAB, 0);
+            close(g_pwr_fd);
+            g_pwr_fd = -1;
+        }
+        if (g_stay_awake_owned) {
+            unlink(STAY_AWAKE_FILE);
+            g_stay_awake_owned = 0;
+        }
+        if (g_stay_alive_owned) {
+            unlink(STAY_ALIVE_FILE);
+            g_stay_alive_owned = 0;
+        }
+        unlink(KEEP_AWAKE_MARKER);
+        g_pwr_down = 0;
+        g_pwr_down_ms = 0;
+        g_pwr_long_fired = 0;
+        g_keep_awake = 0;
+        fprintf(stderr, "[KEEP_AWAKE] disabled, restored stock power key & sleep\n");
+    }
+}
+
+int platform_keep_awake_get(void) {
+    return g_keep_awake;
+}
+
+void platform_keep_awake_shutdown(void) {
+    platform_keep_awake_set(0);
+}
+
+PowerKeyEvent platform_powerkey_poll(unsigned int now_ms) {
+    if (g_pwr_fd < 0) return PWRKEY_NONE;
+
+    PowerKeyEvent ret = PWRKEY_NONE;
+    struct input_event ev;
+    for (;;) {
+        ssize_t n = read(g_pwr_fd, &ev, sizeof(ev));
+        if (n != (ssize_t)sizeof(ev)) break;
+        if (ev.type == EV_KEY && ev.code == KEY_POWER) {
+            if (ev.value == 1) {
+                g_pwr_down = 1;
+                g_pwr_down_ms = now_ms;
+                g_pwr_long_fired = 0;
+            } else if (ev.value == 0) {
+                if (g_pwr_down) {
+                    g_pwr_down = 0;
+                    if (!g_pwr_long_fired) {
+                        ret = PWRKEY_SHORT_PRESS;
+                    }
+                }
+            }
+        }
+    }
+
+    if (ret == PWRKEY_NONE && g_pwr_down && !g_pwr_long_fired &&
+        (now_ms - g_pwr_down_ms) >= 1500u) {
+        g_pwr_long_fired = 1;
+        ret = PWRKEY_LONG_PRESS;
+    }
+    return ret;
 }

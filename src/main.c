@@ -81,6 +81,7 @@ static SleepAction   g_sleep_action = SLEEP_ACT_PAUSE;
 static int           g_offline_mode = 0;
 static int           g_net_fail_streak = 0;
 static int           g_want_poweroff = 0;
+static int           g_keep_awake_cfg = 1; /* Prevent Stock OS suspend & grab Power key (default ON) */
 
 /* USB Audio linkage settings & state */
 #define USB_OPT_COUNT 8
@@ -168,6 +169,8 @@ static void settings_load(void) {
             if (v >= 0 && v < USB_HOTPLUG_MODE_COUNT) g_usb_cfg.hotplug_mode = v;
         } else if (sscanf(line, "usb_dim_eq_preset=%d", &v) == 1) {
             if (v >= 0 && v < USB_DIM_EQ_COUNT) g_usb_cfg.dim_eq_preset = v;
+        } else if (sscanf(line, "keep_awake=%d", &v) == 1) {
+            g_keep_awake_cfg = (v != 0);
         }
     }
     fclose(f);
@@ -179,7 +182,7 @@ static void settings_save(void) {
     fprintf(f,
             "led_override=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n"
             "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\n"
-            "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\n",
+            "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nkeep_awake=%d\n",
             platform_led_get_override() ? 1 : 0,
             (int)platform_cpu_get_mode(),
             (int)platform_eco_get_mode(),
@@ -188,7 +191,8 @@ static void settings_save(void) {
             g_usb_cfg.hi_res_32bit ? 1 : 0,
             g_usb_cfg.native_rate ? 1 : 0,
             g_usb_cfg.hotplug_mode,
-            g_usb_cfg.dim_eq_preset);
+            g_usb_cfg.dim_eq_preset,
+            g_keep_awake_cfg ? 1 : 0);
     fclose(f);
     rename("kikoeru.cfg.tmp", "kikoeru.cfg");
 }
@@ -1237,9 +1241,10 @@ static void queue_seek_delta(double delta) {
     g_ui_dirty = 1;
 }
 
-/* Simple menu modal */
-#define MENU_ITEMS 10
+/* Two-column categorized menu modal */
+#define MENU_LEFT_ITEMS 6
 static int g_menu_open = 0;
+static int g_menu_col = 0; /* 0 = Audio/Content (Left), 1 = System/Hardware (Right) */
 static int g_menu_sel = 0;
 
 /* Action / Confirmation modal */
@@ -1262,6 +1267,7 @@ typedef enum {
     ACT_CONFIRM_DEL_FOLDER,
     ACT_CONFIRM_DEL_TRACK,
     ACT_CONFIRM_CANCEL_JOB,
+    ACT_CONFIRM_POWEROFF,
     ACT_NOW_REPEAT,
     ACT_NOW_SLEEP,
     ACT_NOW_SLEEP_ACT,
@@ -1828,6 +1834,11 @@ static void execute_modal_action(ModalAction act) {
             refresh_local_cache();
         }
         break;
+    case ACT_CONFIRM_POWEROFF:
+        resume_capture_current(1);
+        g_want_poweroff = 1;
+        g_want_quit = 1;
+        break;
     case ACT_NOW_REPEAT: {
         RepeatMode next = (RepeatMode)(((int)engine_get_repeat() + 1) % REPEAT_COUNT);
         engine_set_repeat(next);
@@ -1976,8 +1987,21 @@ static void set_offline_mode(int on, const char *toast_msg) {
     g_ui_dirty = 1;
 }
 
-static int menu_item_count(void) {
-    return usbaudio_link_app_installed() ? (MENU_ITEMS + 1) : MENU_ITEMS;
+static int menu_right_count(void) {
+    return usbaudio_link_app_installed() ? 6 : 5;
+}
+
+static int menu_col_count(int col) {
+    return (col == 0) ? MENU_LEFT_ITEMS : menu_right_count();
+}
+
+static void toggle_keep_awake_opt(void) {
+    g_keep_awake_cfg = !g_keep_awake_cfg;
+    platform_keep_awake_set(g_keep_awake_cfg);
+    settings_save();
+    show_toast(g_keep_awake_cfg
+               ? "防休眠接管已开启 (短按电源黑屏 / 长按关机)"
+               : "防休眠接管已关闭 (恢复原厂电源键休眠)");
 }
 
 static void open_usb_dac_detail(void) {
@@ -2120,27 +2144,41 @@ static void handle_dir(int bt) {
     }
 
     if (g_menu_open) {
-        int mcnt = menu_item_count();
-        if (g_menu_sel >= mcnt) g_menu_sel = mcnt - 1;
-        if (bt == BT_UP) g_menu_sel = (g_menu_sel + mcnt - 1) % mcnt;
-        else if (bt == BT_DOWN) g_menu_sel = (g_menu_sel + 1) % mcnt;
+        int rcnt = menu_col_count(g_menu_col);
+        if (g_menu_sel >= rcnt) g_menu_sel = rcnt - 1;
+        if (bt == BT_UP) g_menu_sel = (g_menu_sel + rcnt - 1) % rcnt;
+        else if (bt == BT_DOWN) g_menu_sel = (g_menu_sel + 1) % rcnt;
         else if (bt == BT_LEFT || bt == BT_RIGHT) {
             int d = (bt == BT_RIGHT) ? 1 : -1;
-            if (g_menu_sel == 0) {
-                step_sleep_mode(d);
-            } else if (g_menu_sel == 1) {
-                step_sleep_action(d);
-            } else if (g_menu_sel == 4) {
-                set_offline_mode(!g_offline_mode, NULL);
-            } else if (g_menu_sel == 6) {
-                step_eco_mode(d);
-            } else if (g_menu_sel == 7) {
-                step_cpu_mode(d);
-            } else if (g_menu_sel == 8) {
-                int next_led = !platform_led_get_override();
-                platform_led_set_override(next_led);
-                settings_save();
-                show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
+            if (g_menu_col == 0) {
+                if (g_menu_sel == 0) {
+                    step_sleep_mode(d);
+                } else if (g_menu_sel == 1) {
+                    step_sleep_action(d);
+                } else if (g_menu_sel == 4) {
+                    set_offline_mode(!g_offline_mode, NULL);
+                } else {
+                    g_menu_col = 1;
+                    int nc = menu_col_count(1);
+                    if (g_menu_sel >= nc) g_menu_sel = nc - 1;
+                }
+            } else {
+                if (g_menu_sel == 0) {
+                    toggle_keep_awake_opt();
+                } else if (g_menu_sel == 1) {
+                    step_eco_mode(d);
+                } else if (g_menu_sel == 2) {
+                    step_cpu_mode(d);
+                } else if (g_menu_sel == 3) {
+                    int next_led = !platform_led_get_override();
+                    platform_led_set_override(next_led);
+                    settings_save();
+                    show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
+                } else {
+                    g_menu_col = 0;
+                    int nc = menu_col_count(0);
+                    if (g_menu_sel >= nc) g_menu_sel = nc - 1;
+                }
             }
         }
         return;
@@ -2269,6 +2307,7 @@ static void handle_press(int bt) {
 
     if (bt == BT_MENU) {
         g_menu_open = !g_menu_open;
+        g_menu_col = 0;
         g_menu_sel = 0;
         return;
     }
@@ -2276,91 +2315,103 @@ static void handle_press(int bt) {
     if (g_menu_open) {
         if (bt == BT_B) {
             g_menu_open = 0;
+        } else if (bt == BT_L1 || bt == BT_R1) {
+            g_menu_col = 1 - g_menu_col;
+            int nc = menu_col_count(g_menu_col);
+            if (g_menu_sel >= nc) g_menu_sel = nc - 1;
         } else if (bt == BT_A) {
-            if (g_menu_sel == 0) {
-                step_sleep_mode(1);
-            } else if (g_menu_sel == 1) {
-                step_sleep_action(1);
-            } else if (g_menu_sel == 2) {
-                g_menu_open = 0;
-                if (g_scr != SCR_DL_QUEUE) g_dl_prev_scr = g_scr;
-                g_scr = SCR_DL_QUEUE;
-                refresh_local_cache();
-            } else if (g_menu_sel == 3) {
-                g_menu_open = 0;
-                if (g_scr == SCR_TRACKS && !g_tracks_local_mode && g_browse_work.id > 0) {
-                    api_post_tracks(g_browse_work.id);
-                } else if (g_scr == SCR_TRACKS && g_tracks_local_mode && g_browse_work.id > 0) {
-                    dl_rescan();
-                    reload_local_tracks_after_delete(g_browse_work.id);
-                    show_toast("已刷新本地目录");
-                } else if (g_scr == SCR_WORKS && g_tab == UI_TAB_LOCAL) {
-                    dl_rescan();
-                    refresh_local_cache();
-                    show_toast("已重新扫描本地作品");
-                } else if (g_scr == SCR_DL_QUEUE) {
-                    refresh_local_cache();
-                    show_toast("已刷新下载队列");
-                } else {
-                    if (g_tab == UI_TAB_RANDOM && g_filter_kind == WORK_FILTER_NONE) {
-                        g_page = 1;
-                        next_random_seed();
-                        show_toast("正在换一批随机作品...");
-                    }
-                    post_current_works();
-                }
-            } else if (g_menu_sel == 4) {
-                set_offline_mode(!g_offline_mode, NULL);
-            } else if (g_menu_sel == 5) {
-                g_menu_open = 0;
-                if (g_scr == SCR_NOW) {
-                    set_dim_mode_with_eq(0);
-                    g_scr = SCR_WORKS;
-                } else {
-                    if (g_offline_mode) {
-                        set_offline_mode(0, "正在退出离线模式并重新登录...");
-                    } else {
-                        KikoeruTab target = (g_tab < UI_TAB_LOCAL) ? (KikoeruTab)g_tab : TAB_LATEST;
-                        show_toast("重新连接服务器...");
-                        api_post_login_works(target, g_page);
-                    }
-                }
-            } else if (g_menu_sel == 6) {
-                step_eco_mode(1);
-            } else if (g_menu_sel == 7) {
-                step_cpu_mode(1);
-            } else if (g_menu_sel == 8) {
-                int next_led = !platform_led_get_override();
-                platform_led_set_override(next_led);
-                settings_save();
-                show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-            } else if (usbaudio_link_app_installed() && g_menu_sel == 9) {
-                if (usbaudio_link_daemon_alive()) {
+            if (g_menu_col == 0) {
+                if (g_menu_sel == 0) {
+                    step_sleep_mode(1);
+                } else if (g_menu_sel == 1) {
+                    step_sleep_action(1);
+                } else if (g_menu_sel == 2) {
                     g_menu_open = 0;
-                    if (g_scr != SCR_USB_AUDIO) g_usb_prev_scr = g_scr;
-                    g_scr = SCR_USB_AUDIO;
-                    g_usb_sel = 0;
-                    usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
-                } else {
-                    show_toast("正在启动 UsbAudio 后台服务...");
-                    if (usbaudio_link_launch_daemon() == 0) {
-                        UsbLinkState ust;
-                        usbaudio_link_get_state(&ust);
-                        if (g_usb_cfg.enabled && ust.connected && ust.card_index >= 1) {
-                            apply_usb_audio_route(0);
+                    if (g_scr != SCR_DL_QUEUE) g_dl_prev_scr = g_scr;
+                    g_scr = SCR_DL_QUEUE;
+                    refresh_local_cache();
+                } else if (g_menu_sel == 3) {
+                    g_menu_open = 0;
+                    if (g_scr == SCR_TRACKS && !g_tracks_local_mode && g_browse_work.id > 0) {
+                        api_post_tracks(g_browse_work.id);
+                    } else if (g_scr == SCR_TRACKS && g_tracks_local_mode && g_browse_work.id > 0) {
+                        dl_rescan();
+                        reload_local_tracks_after_delete(g_browse_work.id);
+                        show_toast("已刷新本地目录");
+                    } else if (g_scr == SCR_WORKS && g_tab == UI_TAB_LOCAL) {
+                        dl_rescan();
+                        refresh_local_cache();
+                        show_toast("已重新扫描本地作品");
+                    } else if (g_scr == SCR_DL_QUEUE) {
+                        refresh_local_cache();
+                        show_toast("已刷新下载队列");
+                    } else {
+                        if (g_tab == UI_TAB_RANDOM && g_filter_kind == WORK_FILTER_NONE) {
+                            g_page = 1;
+                            next_random_seed();
+                            show_toast("正在换一批随机作品...");
                         }
+                        post_current_works();
+                    }
+                } else if (g_menu_sel == 4) {
+                    set_offline_mode(!g_offline_mode, NULL);
+                } else if (g_menu_sel == 5) {
+                    g_menu_open = 0;
+                    if (g_scr == SCR_NOW) {
+                        set_dim_mode_with_eq(0);
+                        g_scr = SCR_WORKS;
+                    } else {
+                        if (g_offline_mode) {
+                            set_offline_mode(0, "正在退出离线模式并重新登录...");
+                        } else {
+                            KikoeruTab target = (g_tab < UI_TAB_LOCAL) ? (KikoeruTab)g_tab : TAB_LATEST;
+                            show_toast("重新连接服务器...");
+                            api_post_login_works(target, g_page);
+                        }
+                    }
+                }
+            } else {
+                int show_usb = usbaudio_link_app_installed();
+                int quit_idx = menu_right_count() - 1;
+                if (g_menu_sel == 0) {
+                    toggle_keep_awake_opt();
+                } else if (g_menu_sel == 1) {
+                    step_eco_mode(1);
+                } else if (g_menu_sel == 2) {
+                    step_cpu_mode(1);
+                } else if (g_menu_sel == 3) {
+                    int next_led = !platform_led_get_override();
+                    platform_led_set_override(next_led);
+                    settings_save();
+                    show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
+                } else if (show_usb && g_menu_sel == 4) {
+                    if (usbaudio_link_daemon_alive()) {
                         g_menu_open = 0;
-                        if (g_scr != SCR_USB_AUDIO) g_usb_prev_scr = g_scr;
+                        if (g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) g_usb_prev_scr = g_scr;
                         g_scr = SCR_USB_AUDIO;
                         g_usb_sel = 0;
-                        show_toast("UsbAudio 后台服务已启动");
+                        usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
                     } else {
-                        show_toast("启动 UsbAudio 服务失败");
+                        show_toast("正在启动 UsbAudio 后台服务...");
+                        if (usbaudio_link_launch_daemon() == 0) {
+                            UsbLinkState ust;
+                            usbaudio_link_get_state(&ust);
+                            if (g_usb_cfg.enabled && ust.connected && ust.card_index >= 1) {
+                                apply_usb_audio_route(0);
+                            }
+                            g_menu_open = 0;
+                            if (g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) g_usb_prev_scr = g_scr;
+                            g_scr = SCR_USB_AUDIO;
+                            g_usb_sel = 0;
+                            show_toast("UsbAudio 后台服务已启动");
+                        } else {
+                            show_toast("启动 UsbAudio 服务失败");
+                        }
                     }
+                } else if (g_menu_sel == quit_idx) {
+                    g_menu_open = 0;
+                    g_want_quit = 1;
                 }
-            } else if (g_menu_sel == menu_item_count() - 1) {
-                g_menu_open = 0;
-                g_want_quit = 1;
             }
         }
         return;
@@ -4129,16 +4180,37 @@ static void draw_usb_dac_detail(const PlatformStatus *st) {
 }
 
 static void draw_menu_overlay(void) {
-    ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 150 });
+    ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 160 });
     int show_usb = usbaudio_link_app_installed();
-    int mcnt = show_usb ? (MENU_ITEMS + 1) : MENU_ITEMS;
-    int mw = 580, mh = 86 + mcnt * 49;
-    int mx = (WIN_W - mw) / 2, my = (WIN_H - mh) / 2;
+    int rcnt = menu_right_count();
+    int max_rows = (MENU_LEFT_ITEMS > rcnt) ? MENU_LEFT_ITEMS : rcnt;
+
+    int mw = 900;
+    int mh = 148 + max_rows * 54;
+    int mx = (WIN_W - mw) / 2;
+    int my = (WIN_H - mh) / 2;
     ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
     ui_round_outline(mx, my, mw, mh, 16, 2, COL_ACCENT);
-    ui_draw_text(F_M, "功能菜单", WIN_W / 2, my + 18, 300, ALIGN_CENTER, COL_WHITE);
+    ui_draw_text(F_M, "功能菜单", WIN_W / 2, my + 16, 300, ALIGN_CENTER, COL_WHITE);
 
-    char dl_item[64];
+    /* Column headers & center divider */
+    int col_w = 408;
+    int lx = mx + 28;
+    int rx = mx + mw - 28 - col_w;
+    int hdr_y = my + 60;
+    int list_y = my + 96;
+
+    ui_draw_text(F_XS, "音声与播放", lx + col_w / 2, hdr_y, col_w, ALIGN_CENTER,
+                 g_menu_col == 0 ? COL_ACCENT : COL_DIM);
+    ui_draw_text(F_XS, "系统与硬件", rx + col_w / 2, hdr_y, col_w, ALIGN_CENTER,
+                 g_menu_col == 1 ? COL_BLUE : COL_DIM);
+    ui_fill(mx + mw / 2, hdr_y + 2, 1, max_rows * 54 + 26, (SDL_Color){ 44, 52, 72, 255 });
+
+    /* Left column items (Audio & Content) */
+    char sleep_s[32], sleep_item[64], sleep_act_item[64], dl_item[64];
+    format_sleep_status(sleep_s, sizeof(sleep_s), SDL_GetTicks());
+    snprintf(sleep_item, sizeof(sleep_item), "睡眠定时: %s", sleep_s);
+    snprintf(sleep_act_item, sizeof(sleep_act_item), "到时操作: %s", sleep_action_label(g_sleep_action));
     if (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0) {
         snprintf(dl_item, sizeof(dl_item), "下载管理 (进行中 %d)",
                  g_dl_stats.active_jobs + g_dl_stats.queued_jobs);
@@ -4148,65 +4220,81 @@ static void draw_menu_overlay(void) {
         snprintf(dl_item, sizeof(dl_item), "下载管理");
     }
 
-    char sleep_s[32], sleep_item[64];
-    format_sleep_status(sleep_s, sizeof(sleep_s), SDL_GetTicks());
-    snprintf(sleep_item, sizeof(sleep_item), "睡眠定时: %s", sleep_s);
+    const char *l_items[MENU_LEFT_ITEMS] = {
+        sleep_item,
+        sleep_act_item,
+        dl_item,
+        "刷新当前页面",
+        g_offline_mode ? "离线模式: 开 (仅本地)" : "离线模式: 关",
+        g_scr == SCR_NOW ? "返回作品列表" : "重新登录服务器"
+    };
+    int l_accent[MENU_LEFT_ITEMS] = {
+        g_sleep_mode != SLEEP_OFF,
+        g_sleep_action == SLEEP_ACT_POWEROFF,
+        (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0),
+        0,
+        g_offline_mode,
+        0
+    };
 
-    char sleep_act_item[64];
-    snprintf(sleep_act_item, sizeof(sleep_act_item), "到时操作: %s", sleep_action_label(g_sleep_action));
+    int fh_s = ui_font_height(F_S);
+    for (int i = 0; i < MENU_LEFT_ITEMS; i++) {
+        int iy = list_y + i * 54;
+        int sel = (g_menu_col == 0 && i == g_menu_sel);
+        draw_card_frame(lx, iy, col_w, 46, 10, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
+        SDL_Color tc = sel ? COL_WHITE : (l_accent[i] ? COL_ACCENT : COL_GRAY);
+        ui_draw_text(F_S, l_items[i], lx + col_w / 2, iy + (46 - fh_s) / 2, col_w - 28, ALIGN_CENTER, tc);
+    }
 
-    char eco_item[80];
+    /* Right column items (System & Hardware) */
+    char eco_item[80], cpu_item[64], usb_item[96] = "";
     snprintf(eco_item, sizeof(eco_item), "息屏省电: %s", platform_eco_mode_label(platform_eco_get_mode()));
-
-    char cpu_item[64];
     snprintf(cpu_item, sizeof(cpu_item), "亮屏 CPU: %s", platform_cpu_mode_label(platform_cpu_get_mode()));
-
-    char usb_item[96] = "";
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
     if (show_usb) {
         if (ust.daemon_alive) {
             if (ust.connected && ust.card_name[0]) {
-                snprintf(usb_item, sizeof(usb_item), "USB 音频联动: %.26s", ust.card_name);
+                snprintf(usb_item, sizeof(usb_item), "USB 音频: %.18s", ust.card_name);
             } else {
                 snprintf(usb_item, sizeof(usb_item), "USB 音频联动: 待接入");
             }
         } else {
-            snprintf(usb_item, sizeof(usb_item), "USB 音频联动: 未启动 (按 A 启动)");
+            snprintf(usb_item, sizeof(usb_item), "USB 音频: 未启动 (A启动)");
         }
     }
 
-    const char *items[MENU_ITEMS + 1];
-    int idx = 0;
-    items[idx++] = sleep_item;
-    items[idx++] = sleep_act_item;
-    items[idx++] = dl_item;
-    items[idx++] = "刷新当前页面";
-    items[idx++] = g_offline_mode ? "离线模式: 开 (仅本地)" : "离线模式: 关";
-    items[idx++] = g_scr == SCR_NOW ? "返回作品列表" : "重新登录服务器";
-    items[idx++] = eco_item;
-    items[idx++] = cpu_item;
-    items[idx++] = platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关";
+    const char *r_items[6];
+    int r_accent[6] = { 0 };
+    int r_danger[6] = { 0 };
+    int ri = 0;
+    r_items[ri] = g_keep_awake_cfg ? "防休眠接管: 开" : "防休眠接管: 关";
+    r_accent[ri++] = g_keep_awake_cfg;
+    r_items[ri] = eco_item;
+    r_accent[ri++] = (platform_eco_get_mode() != ECO_MODE_OFF);
+    r_items[ri] = cpu_item;
+    r_accent[ri++] = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
+    r_items[ri] = platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关";
+    r_accent[ri++] = platform_led_get_override();
     if (show_usb) {
-        items[idx++] = usb_item;
+        r_items[ri] = usb_item;
+        r_accent[ri++] = (ust.daemon_alive && ust.connected && g_usb_cfg.enabled);
     }
-    items[idx++] = "退出 Kikoeru";
+    r_items[ri] = "退出 Kikoeru";
+    r_danger[ri++] = 1;
 
-    for (int i = 0; i < mcnt; i++) {
-        int iy = my + 68 + i * 49;
-        int sel = (i == g_menu_sel);
-        draw_card_frame(mx + 24, iy, mw - 48, 42, 10, sel, sel ? COL_CARD_SEL : COL_CARD, COL_ACCENT);
-        int is_accent = ((i == 0 && g_sleep_mode != SLEEP_OFF) ||
-                         (i == 1 && g_sleep_action == SLEEP_ACT_POWEROFF) ||
-                         (i == 2 && (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0)) ||
-                         (i == 4 && g_offline_mode) ||
-                         (i == 6 && platform_eco_get_mode() != ECO_MODE_OFF) ||
-                         (i == 7 && platform_cpu_get_mode() != CPU_MODE_DEFAULT) ||
-                         (i == 8 && platform_led_get_override()) ||
-                         (show_usb && i == 9 && ust.daemon_alive && ust.connected && g_usb_cfg.enabled));
-        SDL_Color tc = sel ? COL_WHITE : (is_accent ? COL_ACCENT : COL_GRAY);
-        ui_draw_text(F_S, items[i], WIN_W / 2, iy + 7, mw - 72, ALIGN_CENTER, tc);
+    for (int i = 0; i < ri; i++) {
+        int iy = list_y + i * 54;
+        int sel = (g_menu_col == 1 && i == g_menu_sel);
+        SDL_Color bg = sel ? (r_danger[i] ? COL_ERR_BG : COL_CARD_SEL) : COL_CARD;
+        SDL_Color bd = r_danger[i] ? COL_ERR : COL_BLUE;
+        SDL_Color tc = r_danger[i] ? (sel ? COL_WHITE : COL_ERR) : (sel ? COL_WHITE : (r_accent[i] ? COL_ACCENT : COL_GRAY));
+        draw_card_frame(rx, iy, col_w, 46, 10, sel, bg, bd);
+        ui_draw_text(F_S, r_items[i], rx + col_w / 2, iy + (46 - fh_s) / 2, col_w - 28, ALIGN_CENTER, tc);
     }
+
+    ui_draw_text(F_XS, "上下 选择   L1/R1 切换左右列   左右 / A 调节执行   B 关闭",
+                 WIN_W / 2, my + mh - 36, mw - 48, ALIGN_CENTER, COL_DIM);
 }
 
 static void draw_qpick_overlay(const EngineSnap *sn) {
@@ -4317,6 +4405,7 @@ int main(int argc, char **argv) {
     platform_led_init();
     platform_cpu_init();
     settings_load();
+    platform_keep_awake_set(g_keep_awake_cfg);
     resume_load();
 
     if (engine_init() != 0) {
@@ -4388,6 +4477,26 @@ int main(int argc, char **argv) {
         }
 
         Uint32 now = SDL_GetTicks();
+
+        /* Handle exclusively-grabbed hardware Power button (short press = screen off/wake, long press = confirm poweroff) */
+        PowerKeyEvent pkev = platform_powerkey_poll(now);
+        if (pkev == PWRKEY_SHORT_PRESS) {
+            if (platform_is_screen_off()) {
+                platform_screen_wake();
+                g_ui_dirty = 1;
+            } else {
+                platform_screen_off(ui_renderer());
+            }
+        } else if (pkev == PWRKEY_LONG_PRESS) {
+            if (platform_is_screen_off()) platform_screen_wake();
+            if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
+            g_menu_open = 0;
+            g_qpick_open = 0;
+            open_confirm_modal("确认关机",
+                               "长按电源键触发关机。确认后将保存当前续播进度并安全关闭设备。",
+                               NULL, -1, 0, "保存进度并关机", ACT_CONFIRM_POWEROFF);
+            g_ui_dirty = 1;
+        }
         if (held_dir >= 0 && !platform_is_screen_off() && !platform_is_dim_mode() && now >= next_repeat) {
             handle_dir(held_dir);
             next_repeat = now + 90;
@@ -4691,7 +4800,7 @@ int main(int argc, char **argv) {
 
         if (screen_off) {
             prev_screen_off = 1;
-            int off_wait = (is_playing && led_active_off) ? 45 : 500;
+            int off_wait = (is_playing && led_active_off) ? 45 : (platform_keep_awake_get() ? 80 : 500);
             SDL_WaitEventTimeout(NULL, off_wait);
             continue;
         }
@@ -4758,6 +4867,7 @@ int main(int argc, char **argv) {
 
     set_dim_mode_with_eq(0);
     resume_capture_current(1);
+    platform_keep_awake_shutdown();
     platform_restore_brightness();
     platform_cpu_shutdown();
     platform_wifi_shutdown();
