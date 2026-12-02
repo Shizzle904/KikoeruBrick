@@ -32,6 +32,7 @@ int  ui_draw_text_wrap(int font_idx, const char *s, int x, int y, int maxw, int 
 int  ui_draw_text_wrap_align(int font_idx, const char *s, int x, int y, int maxw, int maxh, int align, SDL_Color col);
 int  ui_measure_text_wrap(int font_idx, const char *s, int maxw, int maxh, SDL_Color col);
 int  ui_text_width(int font_idx, const char *s);
+int  ui_font_height(int font_idx);
 
 void ui_fill(int x, int y, int w, int h, SDL_Color col);
 void ui_fill_round(int x, int y, int w, int h, int r, SDL_Color col);

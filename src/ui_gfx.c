@@ -312,6 +312,11 @@ void ui_shutdown(void) {
 SDL_Renderer *ui_renderer(void) { return ren; }
 SDL_Window   *ui_window(void)   { return win; }
 
+int ui_font_height(int font_idx) {
+    if (font_idx < 0 || font_idx >= F_COUNT || !fonts[font_idx]) return 20;
+    return TTF_FontHeight(fonts[font_idx]);
+}
+
 /* ============================ UTF-8 & font fallback ============================ */
 static int u8next(const char **pp) {
     const unsigned char *p = (const unsigned char *)*pp;

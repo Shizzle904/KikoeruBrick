@@ -3,6 +3,30 @@
 All notable changes to **KikoeruBrick** are documented in this file.  
 This project adheres to [Semantic Versioning (SemVer)](https://semver.org/).
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- **与 [UsbAudioBrick](https://github.com/Shizzle904/UsbAudioBrick) 的零耦合深度联动引擎（`usbaudio_link`）**：
+  - **本地安装自动检测与应用内一键拉起**：自动检测本地是否安装 `UsbAudioBrick`；未安装且守护未运行时彻底隐藏全部 USB 音频模块与菜单入口；已安装但未启动后台服务时，可在 `MENU` 菜单按 `A` 一键拉起服务并进入设置页。
+  - **32-bit 浮点高位深管线与原生采样率自适应直通**：
+    - 8 MB 统一环形缓冲支持 `AUDIO_F32SYS` → `AUDIO_S32SYS` → `AUDIO_S16SYS` 自动降级；
+    - 内置纯 C 零外部进程文件头探测（WAV / FLAC / MP3 / Opus / Vorbis / M4A），实时提取曲目编码、原生采样率、位深、声道数与比特率，并自动匹配 USB DAC 支持列表直通输出（消除无谓重采样）。
+  - **USB DAC 热插拔无缝切换与拔出防社死**：
+    - 支持 `插入切换 + 拔出暂停` / `仅插入自动切换` / `关闭` 三档策略；插入小尾巴自动无缝切至 USB DAC 续播，拔出瞬间暂停并保存续播进度防止机身外放漏音。
+  - **独立 `USB 音频联动设置` 页与 `USB DAC 硬件详情` 页**：
+    - 设置页顶部实时展示当前播放文件的编码/采样率/位深/比特率、实际输出链路及守护/DAC 状态，提供 8 项联动配置并持久化至 `kikoeru.cfg`；
+    - 详情页实时解析 `/proc/asound/card<N>/` 展示设备型号、USB VID:PID、硬件混音器 dB 量程、实时 `hw_params` 状态及全部 `Playback Altsets` 支持格式、位深、采样率与无损 PCM 比特率。
+  - **播放页 `X` 快捷盲操切 EQ & 暗夜模式自动切 EQ**：
+    - 播放中按 `X` 在「字幕偏移」下方直接切换 10 段全局 EQ 开关与 7+4 套预设（通过 `/tmp/usbeq_params.bin` 零延迟生效并与 `UsbAudioBrick` 双向同步）；
+    - 支持进入暗夜床头模式自动切换指定 EQ 预设（如 `深夜轻听`），退出暗夜模式自动还原原预设。
+  - **全界面状态栏 `DAC` 高亮标识**：接入外部 USB DAC 时在全部页面顶部状态栏高亮显示 `DAC` 徽章。
+
+### Changed
+- **全程序顶部状态栏对齐与视觉统一**：统一所有页面顶栏高度为 `64px`，新增 `ui_font_height()` 按实际字体行高严格垂直居中时钟、电量、WiFi/电池图标、`DAC`/`定时` 胶囊与页码文字，统一 `14px` 分组间距与 `24px` 边距。
+- **深度调优 7 套内置 EQ 预设曲线**：同步 `UsbAudioBrick v1.1.0` 的对称塑形曲线（峰谷跨度 `7.5~12 dB`），不同预设听感区分度显著提升。
+
+---
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

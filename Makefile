@@ -8,8 +8,8 @@ CFLAGS  = -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -pthread -D_REENTRANT
           -I$(SYSROOT)/usr/include/SDL2 $(EXTRA_CFLAGS)
 LIBS    = -lSDL2_ttf -lSDL2 -lm -lpthread
 
-OBJS = src/main.c src/platform.c src/ui_gfx.c src/http.c src/kikoeru.c src/engine.c src/download.c src/cJSON.c
-HDRS = src/platform.h src/ui_gfx.h src/http.h src/kikoeru.h src/engine.h src/download.h src/cJSON.h src/stb_image.h
+OBJS = src/main.c src/platform.c src/ui_gfx.c src/http.c src/kikoeru.c src/engine.c src/download.c src/usbaudio_link.c src/cJSON.c
+HDRS = src/platform.h src/ui_gfx.h src/http.h src/kikoeru.h src/engine.h src/download.h src/usbaudio_link.h src/cJSON.h src/stb_image.h
 
 .PHONY: all clean
 
