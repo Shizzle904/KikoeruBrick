@@ -147,6 +147,10 @@ static void settings_load(void) {
         int v = 0;
         if (sscanf(line, "led_override=%d", &v) == 1) {
             platform_led_set_override(v != 0);
+        } else if (sscanf(line, "cpu_uv_mode=%d", &v) == 1) {
+            if (v >= 0 && v < CPU_UV_COUNT) {
+                platform_cpu_uv_set_mode((CpuUvMode)v);
+            }
         } else if (sscanf(line, "cpu_mode=%d", &v) == 1) {
             if (v >= 0 && v < CPU_MODE_COUNT) {
                 platform_cpu_set_mode((CpuMode)v);
@@ -180,10 +184,11 @@ static void settings_save(void) {
     FILE *f = fopen("kikoeru.cfg.tmp", "w");
     if (!f) return;
     fprintf(f,
-            "led_override=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n"
+            "led_override=%d\ncpu_uv_mode=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n"
             "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\n"
             "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nkeep_awake=%d\n",
             platform_led_get_override() ? 1 : 0,
+            (int)platform_cpu_uv_get_mode(),
             (int)platform_cpu_get_mode(),
             (int)platform_eco_get_mode(),
             (int)g_sleep_action,
@@ -1932,16 +1937,55 @@ static void execute_modal_action(ModalAction act) {
 }
 
 /* ---------------- Actions ---------------- */
+static void fmt_mv_x10(int mv_x10, char *out, size_t n) {
+    if ((mv_x10 % 10) == 0) snprintf(out, n, "%d", mv_x10 / 10);
+    else                    snprintf(out, n, "%d.%d", mv_x10 / 10, mv_x10 % 10);
+}
+
 static void step_cpu_mode(int delta) {
     int next = ((int)platform_cpu_get_mode() + delta + CPU_MODE_COUNT) % CPU_MODE_COUNT;
     platform_cpu_set_mode((CpuMode)next);
     settings_save();
-    char msg[96];
+    char msg[128];
     int mhz = platform_cpu_applied_mhz();
-    if (mhz > 0) {
+    int uv_mv = platform_cpu_uv_applied_mv_x10();
+    int vcpu = platform_cpu_vcpu_mv_x10();
+    if (mhz > 0 && uv_mv > 0 && vcpu > 0) {
+        char uvs[16], vcs[16];
+        fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+        fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+        snprintf(msg, sizeof(msg), "亮屏 CPU: %s (%dMHz · -%smV → %smV)",
+                 platform_cpu_mode_label((CpuMode)next), mhz, uvs, vcs);
+    } else if (mhz > 0) {
         snprintf(msg, sizeof(msg), "亮屏 CPU: %s (%dMHz)", platform_cpu_mode_label((CpuMode)next), mhz);
     } else {
         snprintf(msg, sizeof(msg), "亮屏 CPU: %s", platform_cpu_mode_label((CpuMode)next));
+    }
+    show_toast(msg);
+}
+
+static void step_cpu_uv_mode(int delta) {
+    if (!platform_cpu_uv_available()) {
+        show_toast("未检测到 tcs4838 降压芯片，无法启用降压");
+        return;
+    }
+    int next = ((int)platform_cpu_uv_get_mode() + delta + CPU_UV_COUNT) % CPU_UV_COUNT;
+    platform_cpu_uv_set_mode((CpuUvMode)next);
+    settings_save();
+    char msg[128];
+    int uv_mv = platform_cpu_uv_applied_mv_x10();
+    int vcpu = platform_cpu_vcpu_mv_x10();
+    if (next == CPU_UV_OFF) {
+        snprintf(msg, sizeof(msg), "CPU 降压: %s", platform_cpu_uv_mode_label((CpuUvMode)next));
+    } else if (uv_mv > 0 && vcpu > 0) {
+        char uvs[16], vcs[16];
+        fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+        fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+        snprintf(msg, sizeof(msg), "CPU 降压: %s (-%smV → %smV)",
+                 platform_cpu_uv_mode_label((CpuUvMode)next), uvs, vcs);
+    } else {
+        snprintf(msg, sizeof(msg), "CPU 降压: %s (切换非默认 CPU 或息屏省电后生效)",
+                 platform_cpu_uv_mode_label((CpuUvMode)next));
     }
     show_toast(msg);
 }
@@ -1950,8 +1994,17 @@ static void step_eco_mode(int delta) {
     int next = ((int)platform_eco_get_mode() + delta + ECO_MODE_COUNT) % ECO_MODE_COUNT;
     platform_eco_set_mode((EcoMode)next);
     settings_save();
-    char msg[96];
-    snprintf(msg, sizeof(msg), "息屏省电: %s", platform_eco_mode_label((EcoMode)next));
+    char msg[128];
+    int eco_khz = (next == ECO_MODE_LIGHT) ? 816000 : ((next == ECO_MODE_BALANCED) ? 600000 : ((next == ECO_MODE_EXTREME) ? 408000 : 0));
+    int steps = (platform_cpu_uv_available() && eco_khz > 0)
+                ? platform_cpu_uv_steps_for_khz(eco_khz, platform_cpu_uv_get_mode()) : 0;
+    if (steps > 0) {
+        char uvs[16];
+        fmt_mv_x10(steps * 125, uvs, sizeof(uvs));
+        snprintf(msg, sizeof(msg), "息屏省电: %s (降压 -%smV)", platform_eco_mode_label((EcoMode)next), uvs);
+    } else {
+        snprintf(msg, sizeof(msg), "息屏省电: %s", platform_eco_mode_label((EcoMode)next));
+    }
     show_toast(msg);
 }
 
@@ -1988,7 +2041,7 @@ static void set_offline_mode(int on, const char *toast_msg) {
 }
 
 static int menu_right_count(void) {
-    return usbaudio_link_app_installed() ? 6 : 5;
+    return usbaudio_link_app_installed() ? 7 : 6;
 }
 
 static int menu_col_count(int col) {
@@ -2170,6 +2223,8 @@ static void handle_dir(int bt) {
                 } else if (g_menu_sel == 2) {
                     step_cpu_mode(d);
                 } else if (g_menu_sel == 3) {
+                    step_cpu_uv_mode(d);
+                } else if (g_menu_sel == 4) {
                     int next_led = !platform_led_get_override();
                     platform_led_set_override(next_led);
                     settings_save();
@@ -2380,11 +2435,13 @@ static void handle_press(int bt) {
                 } else if (g_menu_sel == 2) {
                     step_cpu_mode(1);
                 } else if (g_menu_sel == 3) {
+                    step_cpu_uv_mode(1);
+                } else if (g_menu_sel == 4) {
                     int next_led = !platform_led_get_override();
                     platform_led_set_override(next_led);
                     settings_save();
                     show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-                } else if (show_usb && g_menu_sel == 4) {
+                } else if (show_usb && g_menu_sel == 5) {
                     if (usbaudio_link_daemon_alive()) {
                         g_menu_open = 0;
                         if (g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) g_usb_prev_scr = g_scr;
@@ -4247,9 +4304,28 @@ static void draw_menu_overlay(void) {
     }
 
     /* Right column items (System & Hardware) */
-    char eco_item[80], cpu_item[64], usb_item[96] = "";
+    char eco_item[80], cpu_item[80], uv_item[80], usb_item[96] = "";
     snprintf(eco_item, sizeof(eco_item), "息屏省电: %s", platform_eco_mode_label(platform_eco_get_mode()));
     snprintf(cpu_item, sizeof(cpu_item), "亮屏 CPU: %s", platform_cpu_mode_label(platform_cpu_get_mode()));
+    if (!platform_cpu_uv_available()) {
+        snprintf(uv_item, sizeof(uv_item), "CPU 降压: 不可用");
+    } else {
+        CpuUvMode uvm = platform_cpu_uv_get_mode();
+        int uv_mv = platform_cpu_uv_applied_mv_x10();
+        int vcpu  = platform_cpu_vcpu_mv_x10();
+        if (uvm == CPU_UV_OFF) {
+            snprintf(uv_item, sizeof(uv_item), "CPU 降压: 关闭 (0mV)");
+        } else if (uv_mv > 0 && vcpu > 0) {
+            char uvs[16], vcs[16];
+            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
+            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
+            snprintf(uv_item, sizeof(uv_item), "CPU 降压: %s (-%smV·%smV)",
+                     (uvm == CPU_UV_CONSERVATIVE) ? "保守" : "推荐", uvs, vcs);
+        } else {
+            snprintf(uv_item, sizeof(uv_item), "CPU 降压: %s (锁频/息屏生效)",
+                     (uvm == CPU_UV_CONSERVATIVE) ? "保守" : "推荐");
+        }
+    }
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
     if (show_usb) {
@@ -4264,9 +4340,9 @@ static void draw_menu_overlay(void) {
         }
     }
 
-    const char *r_items[6];
-    int r_accent[6] = { 0 };
-    int r_danger[6] = { 0 };
+    const char *r_items[8];
+    int r_accent[8] = { 0 };
+    int r_danger[8] = { 0 };
     int ri = 0;
     r_items[ri] = g_keep_awake_cfg ? "防休眠接管: 开" : "防休眠接管: 关";
     r_accent[ri++] = g_keep_awake_cfg;
@@ -4274,6 +4350,8 @@ static void draw_menu_overlay(void) {
     r_accent[ri++] = (platform_eco_get_mode() != ECO_MODE_OFF);
     r_items[ri] = cpu_item;
     r_accent[ri++] = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
+    r_items[ri] = uv_item;
+    r_accent[ri++] = (platform_cpu_uv_available() && platform_cpu_uv_get_mode() != CPU_UV_OFF);
     r_items[ri] = platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关";
     r_accent[ri++] = platform_led_get_override();
     if (show_usb) {

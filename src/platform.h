@@ -82,6 +82,22 @@ CpuMode     platform_cpu_get_mode(void);
 const char *platform_cpu_mode_label(CpuMode mode);
 int         platform_cpu_applied_mhz(void);
 
+/* CPU independent undervolting (tcs4838 @ 6-0041 REG 0x00, 12.5 mV/step) */
+typedef enum {
+    CPU_UV_OFF = 0,          /* 关闭 (0 mV，原厂电压与动态调频) */
+    CPU_UV_CONSERVATIVE,     /* 保守 (高安全裕量，锁频降压) */
+    CPU_UV_RECOMMENDED,      /* 推荐 (实机满载稳压，锁频降压) */
+    CPU_UV_COUNT
+} CpuUvMode;
+
+void        platform_cpu_uv_set_mode(CpuUvMode mode);
+CpuUvMode   platform_cpu_uv_get_mode(void);
+const char *platform_cpu_uv_mode_label(CpuUvMode mode);
+int         platform_cpu_uv_available(void);
+int         platform_cpu_uv_applied_mv_x10(void);
+int         platform_cpu_vcpu_mv_x10(void);
+int         platform_cpu_uv_steps_for_khz(int khz, CpuUvMode mode);
+
 /* Screen-off power-saving profile (auto DVFS + CPU hotplug on screen off, auto restore on wake) */
 typedef enum {
     ECO_MODE_OFF = 0,       /* 关闭（息屏不降频不关核） */

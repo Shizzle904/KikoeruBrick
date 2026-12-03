@@ -48,6 +48,20 @@ if [ -f "$STOPPED_FILE" ]; then
     done < "$STOPPED_FILE"
     rm -f "$STOPPED_FILE"
 fi
+if [ -f /tmp/kikoeru_uv_stock ]; then
+    STOCK_REG0=$(cat /tmp/kikoeru_uv_stock 2>/dev/null)
+    if [ -n "$STOCK_REG0" ] && [ -w /sys/kernel/debug/regmap/6-0041/registers ]; then
+        echo "00 $STOCK_REG0" > /sys/kernel/debug/regmap/6-0041/registers 2>/dev/null || true
+        sleep 0.05 2>/dev/null || true
+    fi
+    rm -f /tmp/kikoeru_uv_stock
+    for c in 1 2 3; do
+        echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true
+    done
+    echo ondemand > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+    echo 408000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+    echo 2000000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+fi
 for c in 1 2 3; do
     echo 1 > "/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true
 done

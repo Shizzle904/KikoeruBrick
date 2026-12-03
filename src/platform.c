@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <linux/input.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -857,23 +858,160 @@ void platform_led_update(SDL_Color accent, float vu_l, float vu_r, int playing,
     }
 }
 
-/* ============================ CPU frequency control ============================ */
-#define CPU_MAX_FREQS 32
+/* ============================ CPU frequency & undervolt control ============================ */
+#define CPU_MAX_FREQS      32
+#define TCS4838_REGMAP     "/sys/kernel/debug/regmap/6-0041/registers"
+#define UV_STOCK_MARKER    "/tmp/kikoeru_uv_stock"
+#define CPU_UV_MAX_STEPS   9     /* Max -112.5 mV (12.5 mV per step) */
+#define CPU_UV_MIN_VSEL    5     /* Hard safety floor: 712.5 + 5*12.5 = 775.0 mV */
 
-static int     cpu_inited = 0;
-static CpuMode cpu_mode = CPU_MODE_DEFAULT;
-static int     cpu_avail[CPU_MAX_FREQS];
-static int     cpu_navail = 0;
-static char    cpu_avail_govs[256] = "";
-static char    cpu_saved_gov[64] = "";
-static int     cpu_saved_min = 0;
-static int     cpu_saved_max = 0;
-static int     cpu_applied_khz = 0;
+static int       cpu_inited = 0;
+static CpuMode   cpu_mode = CPU_MODE_DEFAULT;
+static CpuUvMode cpu_uv_mode = CPU_UV_RECOMMENDED;
+static int       cpu_uv_avail = 0;
+static int       cpu_uv_active = 0;
+static int       cpu_uv_have_stock = 0;
+static uint8_t   cpu_uv_stock_reg0 = 0xCF;
+static int       cpu_uv_applied_steps = 0;
+static int       cpu_vcpu_mv_x10_val = 0;
+static int       cpu_avail[CPU_MAX_FREQS];
+static int       cpu_navail = 0;
+static char      cpu_avail_govs[256] = "";
+static char      cpu_saved_gov[64] = "";
+static int       cpu_saved_min = 0;
+static int       cpu_saved_max = 0;
+static int       cpu_applied_khz = 0;
 
 static const char *CPU_GOV_PATHS[2] = {
     "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
 };
+
+static void cpu_sleep_ms(long ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static int tcs4838_read_reg0(uint8_t *out) {
+    if (!out) return -1;
+    FILE *f = fopen(TCS4838_REGMAP, "r");
+    if (!f) return -1;
+    char line[64];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int r = 0, v = 0;
+        if (sscanf(line, "%x: %x", &r, &v) == 2 && r == 0u) {
+            *out = (uint8_t)(v & 0xFFu);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found ? 0 : -1;
+}
+
+static int tcs4838_write_reg0(uint8_t val) {
+    FILE *f = fopen(TCS4838_REGMAP, "w");
+    if (!f) return -1;
+    int rc = fprintf(f, "00 %02x\n", (unsigned int)val);
+    if (fclose(f) != 0 || rc < 0) return -1;
+    return 0;
+}
+
+static int tcs4838_reg0_to_mv_x10(uint8_t reg0) {
+    return 7125 + (int)(reg0 & 0x3Fu) * 125;
+}
+
+static void uv_write_stock_marker(uint8_t stock_reg0) {
+    FILE *f = fopen(UV_STOCK_MARKER, "w");
+    if (f) {
+        fprintf(f, "%02x\n", (unsigned int)stock_reg0);
+        fclose(f);
+    }
+}
+
+/* Safety Redline #2: Always restore stock voltage BEFORE changing frequency or onlining cores */
+static void cpu_uv_restore_stock(void) {
+    if (cpu_uv_active && cpu_uv_have_stock) {
+        if (tcs4838_write_reg0(cpu_uv_stock_reg0) == 0) {
+            cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(cpu_uv_stock_reg0);
+        }
+        cpu_sleep_ms(5);
+    }
+    cpu_uv_active = 0;
+    cpu_uv_applied_steps = 0;
+    unlink(UV_STOCK_MARKER);
+}
+
+int platform_cpu_uv_steps_for_khz(int khz, CpuUvMode mode) {
+    if (mode == CPU_UV_OFF || khz <= 0) return 0;
+    /* Empirically 4-core full-load verified on Trimui Brick (A133P + tcs4838) with safety margin:
+     *   408 MHz: stock 900.0 mV (0xCF) -> verified 787.5 mV -> rec -100.0 mV (8), cons -62.5 mV (5)
+     *   600 MHz: stock 900.0 mV (0xCF) -> verified 800.0 mV -> rec  -87.5 mV (7), cons -50.0 mV (4)
+     *   816 MHz: stock 900.0 mV (0xCF) -> verified 812.5 mV -> rec  -75.0 mV (6), cons -37.5 mV (3)
+     *  1200 MHz: stock 937.5 mV (0xD2) -> verified 862.5 mV -> rec  -62.5 mV (5), cons -37.5 mV (3)
+     *  1608 MHz: stock 1100  mV (0xDF) -> verified 1025  mV -> rec  -62.5 mV (5), cons -37.5 mV (3)
+     *  2000 MHz: stock 1250  mV (0xEB) -> verified 1200  mV -> rec  -50.0 mV (4), cons -25.0 mV (2)
+     */
+    if (mode == CPU_UV_CONSERVATIVE) {
+        if (khz <= 450000)  return 5;
+        if (khz <= 650000)  return 4;
+        if (khz <= 900000)  return 3;
+        if (khz <= 1250000) return 3;
+        if (khz <= 1650000) return 3;
+        return 2;
+    }
+    /* CPU_UV_RECOMMENDED */
+    if (khz <= 450000)  return 8;
+    if (khz <= 650000)  return 7;
+    if (khz <= 900000)  return 6;
+    if (khz <= 1250000) return 5;
+    if (khz <= 1650000) return 5;
+    return 4;
+}
+
+static void cpu_uv_apply_locked_freq(int target_khz) {
+    if (!cpu_uv_avail || cpu_uv_mode == CPU_UV_OFF) return;
+    int want_steps = platform_cpu_uv_steps_for_khz(target_khz, cpu_uv_mode);
+    if (want_steps <= 0) return;
+    if (want_steps > CPU_UV_MAX_STEPS) want_steps = CPU_UV_MAX_STEPS;
+
+    /* Wait for cpufreq-dt / tcs4838 regulator to settle at this locked frequency's stock OPP voltage */
+    cpu_sleep_ms(15);
+    uint8_t stock_reg0 = 0;
+    if (tcs4838_read_reg0(&stock_reg0) != 0) return;
+    cpu_uv_stock_reg0 = stock_reg0;
+    cpu_uv_have_stock = 1;
+
+    int stock_vsel = (int)(stock_reg0 & 0x3Fu);
+    int target_vsel = stock_vsel - want_steps;
+    if (target_vsel < CPU_UV_MIN_VSEL) target_vsel = CPU_UV_MIN_VSEL;
+    if (target_vsel >= stock_vsel) {
+        cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(stock_reg0);
+        return;
+    }
+
+    uint8_t target_reg0 = (uint8_t)((stock_reg0 & 0xC0u) | (uint8_t)(target_vsel & 0x3Fu));
+    uv_write_stock_marker(stock_reg0);
+    if (tcs4838_write_reg0(target_reg0) == 0) {
+        uint8_t rb = target_reg0;
+        (void)tcs4838_read_reg0(&rb);
+        int rb_vsel = (int)(rb & 0x3Fu);
+        cpu_uv_applied_steps = (stock_vsel > rb_vsel) ? (stock_vsel - rb_vsel) : 0;
+        cpu_uv_active = (cpu_uv_applied_steps > 0);
+        cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(rb);
+        if (!cpu_uv_active) unlink(UV_STOCK_MARKER);
+        fprintf(stderr, "[CPU-UV] locked %dkHz stock=0x%02x(%d.%dmV) -> applied=0x%02x(%d.%dmV, -%d.%dmV)\n",
+                target_khz,
+                (unsigned)stock_reg0, tcs4838_reg0_to_mv_x10(stock_reg0) / 10, tcs4838_reg0_to_mv_x10(stock_reg0) % 10,
+                (unsigned)rb, cpu_vcpu_mv_x10_val / 10, cpu_vcpu_mv_x10_val % 10,
+                (cpu_uv_applied_steps * 125) / 10, (cpu_uv_applied_steps * 125) % 10);
+    } else {
+        unlink(UV_STOCK_MARKER);
+    }
+}
 
 static int cpu_read_str(const char *path, char *out, size_t n) {
     FILE *f = fopen(path, "r");
@@ -1037,11 +1175,27 @@ void platform_cpu_init(void) {
     cpu_saved_max = cpu_read_int("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq");
     if (cpu_saved_max <= 0) cpu_saved_max = cpu_read_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
     cpu_applied_khz = cpu_saved_max;
+
+    /* Probe tcs4838 CPU voltage regulator regmap availability */
+    uint8_t reg0 = 0;
+    if (access(TCS4838_REGMAP, R_OK | W_OK) == 0 && tcs4838_read_reg0(&reg0) == 0) {
+        cpu_uv_avail = 1;
+        cpu_uv_stock_reg0 = reg0;
+        cpu_uv_have_stock = 1;
+        cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(reg0);
+        fprintf(stderr, "[CPU-UV] tcs4838 detected: reg0=0x%02x (%d.%dmV)\n",
+                (unsigned)reg0, cpu_vcpu_mv_x10_val / 10, cpu_vcpu_mv_x10_val % 10);
+    } else {
+        cpu_uv_avail = 0;
+        fprintf(stderr, "[CPU-UV] tcs4838 regmap unavailable; undervolting disabled\n");
+    }
 }
 
 void platform_cpu_shutdown(void) {
     eco_restore_screen_on();
     if (!cpu_inited) return;
+    /* Safety Redline #2 & #3: Unconditionally restore stock voltage before restoring freq/gov */
+    cpu_uv_restore_stock();
     if (cpu_mode != CPU_MODE_DEFAULT) {
         if (cpu_saved_min > 0 && cpu_saved_max > 0) {
             cpu_write_freq_range(cpu_saved_min, cpu_saved_max);
@@ -1053,17 +1207,21 @@ void platform_cpu_shutdown(void) {
     }
 }
 
-void platform_cpu_set_mode(CpuMode mode) {
+static void cpu_apply_active_mode(void) {
     if (!cpu_inited) platform_cpu_init();
-    if ((int)mode < 0 || mode >= CPU_MODE_COUNT) mode = CPU_MODE_DEFAULT;
-    cpu_mode = mode;
+    /* Safety Redline #2: Always restore stock voltage before ANY frequency/governor transition */
+    cpu_uv_restore_stock();
 
-    if (mode == CPU_MODE_DEFAULT) {
+    if (cpu_mode == CPU_MODE_DEFAULT) {
         if (cpu_saved_min > 0 && cpu_saved_max > 0) {
             cpu_write_freq_range(cpu_saved_min, cpu_saved_max);
             cpu_applied_khz = cpu_saved_max;
         }
         if (cpu_saved_gov[0]) cpu_write_gov(cpu_saved_gov);
+        uint8_t rb = 0;
+        if (cpu_uv_avail && tcs4838_read_reg0(&rb) == 0) {
+            cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(rb);
+        }
         return;
     }
 
@@ -1071,16 +1229,25 @@ void platform_cpu_set_mode(CpuMode mode) {
     int max_khz = (cpu_navail > 0) ? cpu_avail[cpu_navail - 1] : 2000000;
     const char *gov = NULL;
 
-    if (mode == CPU_MODE_ULTRA_LOW) {
+    if (cpu_mode == CPU_MODE_ULTRA_LOW) {
         max_khz = cpu_pick_nearest_freq(600000);
         gov = cpu_pick_gov(0);
-    } else if (mode == CPU_MODE_LOW) {
+    } else if (cpu_mode == CPU_MODE_LOW) {
         max_khz = cpu_pick_nearest_freq(816000);
         gov = cpu_pick_gov(0);
-    } else if (mode == CPU_MODE_BALANCED) {
+    } else if (cpu_mode == CPU_MODE_BALANCED) {
         max_khz = cpu_pick_nearest_freq(1200000);
         gov = cpu_pick_gov(0);
-    } else if (mode == CPU_MODE_PERF) {
+    } else if (cpu_mode == CPU_MODE_PERF) {
+        min_khz = max_khz;
+        gov = cpu_pick_gov(1);
+    }
+
+    /* Safety Redline #1: Lock frequency via performance governor when undervolting is active,
+       otherwise dynamic governors rewrite tcs4838 on every frequency hop and cancel UV. */
+    int want_uv = (cpu_uv_avail && cpu_uv_mode != CPU_UV_OFF &&
+                   platform_cpu_uv_steps_for_khz(max_khz, cpu_uv_mode) > 0);
+    if (want_uv) {
         min_khz = max_khz;
         gov = cpu_pick_gov(1);
     }
@@ -1088,6 +1255,20 @@ void platform_cpu_set_mode(CpuMode mode) {
     cpu_write_gov(gov);
     cpu_write_freq_range(min_khz, max_khz);
     cpu_applied_khz = max_khz;
+
+    if (want_uv) {
+        cpu_uv_apply_locked_freq(max_khz);
+    } else if (cpu_uv_avail) {
+        uint8_t rb = 0;
+        if (tcs4838_read_reg0(&rb) == 0) cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(rb);
+    }
+}
+
+void platform_cpu_set_mode(CpuMode mode) {
+    if (!cpu_inited) platform_cpu_init();
+    if ((int)mode < 0 || mode >= CPU_MODE_COUNT) mode = CPU_MODE_DEFAULT;
+    cpu_mode = mode;
+    if (!g_screen_off) cpu_apply_active_mode();
 }
 
 CpuMode platform_cpu_get_mode(void) {
@@ -1109,7 +1290,51 @@ int platform_cpu_applied_mhz(void) {
     return (cpu_applied_khz > 0) ? (cpu_applied_khz / 1000) : 0;
 }
 
-/* ============================ Screen-off Eco Mode (DVFS + Hotplug) ============================ */
+void platform_cpu_uv_set_mode(CpuUvMode mode) {
+    if (!cpu_inited) platform_cpu_init();
+    if ((int)mode < 0 || mode >= CPU_UV_COUNT) mode = CPU_UV_RECOMMENDED;
+    cpu_uv_mode = mode;
+    if (g_screen_off) {
+        if (platform_eco_get_mode() != ECO_MODE_OFF) eco_apply_screen_off();
+    } else {
+        cpu_apply_active_mode();
+    }
+}
+
+CpuUvMode platform_cpu_uv_get_mode(void) {
+    return cpu_uv_mode;
+}
+
+const char *platform_cpu_uv_mode_label(CpuUvMode mode) {
+    switch (mode) {
+    case CPU_UV_OFF:          return "关闭 (原厂电压)";
+    case CPU_UV_CONSERVATIVE: return "保守降压";
+    case CPU_UV_RECOMMENDED:  return "推荐稳压";
+    default:                  return "推荐稳压";
+    }
+}
+
+int platform_cpu_uv_available(void) {
+    if (!cpu_inited) platform_cpu_init();
+    return cpu_uv_avail;
+}
+
+int platform_cpu_uv_applied_mv_x10(void) {
+    return cpu_uv_active ? (cpu_uv_applied_steps * 125) : 0;
+}
+
+int platform_cpu_vcpu_mv_x10(void) {
+    if (!cpu_inited) platform_cpu_init();
+    if (cpu_uv_avail) {
+        uint8_t rb = 0;
+        if (tcs4838_read_reg0(&rb) == 0) {
+            cpu_vcpu_mv_x10_val = tcs4838_reg0_to_mv_x10(rb);
+        }
+    }
+    return cpu_vcpu_mv_x10_val;
+}
+
+/* ============================ Screen-off Eco Mode (DVFS + Hotplug + UV) ============================ */
 static EcoMode eco_mode = ECO_MODE_BALANCED;
 static int     eco_active = 0;
 
@@ -1126,6 +1351,8 @@ static void cpu_set_online_cores(int count) {
 static void eco_apply_screen_off(void) {
     if (eco_mode == ECO_MODE_OFF) return;
     if (!cpu_inited) platform_cpu_init();
+    /* Safety Redline #2: Restore stock voltage before changing freq/cores */
+    cpu_uv_restore_stock();
     eco_active = 1;
 
     int min_khz = (cpu_navail > 0) ? cpu_avail[0] : 408000;
@@ -1145,19 +1372,33 @@ static void eco_apply_screen_off(void) {
         if (cpu_gov_supported("powersave")) gov = "powersave";
     }
 
+    int want_uv = (cpu_uv_avail && cpu_uv_mode != CPU_UV_OFF &&
+                   platform_cpu_uv_steps_for_khz(max_khz, cpu_uv_mode) > 0);
+    if (want_uv) {
+        min_khz = max_khz;
+        gov = cpu_pick_gov(1);
+    }
+
     cpu_write_gov(gov);
     cpu_write_freq_range(min_khz, max_khz);
     cpu_set_online_cores(cores);
-    fprintf(stderr, "[ECO] screen-off applied: mode=%d max=%dkHz cores=%d gov=%s\n",
-            (int)eco_mode, max_khz, cores, gov ? gov : "");
+    if (want_uv) {
+        cpu_uv_apply_locked_freq(max_khz);
+    }
+    fprintf(stderr, "[ECO] screen-off applied: mode=%d freq=%dkHz cores=%d gov=%s uv=-%d.%dmV\n",
+            (int)eco_mode, max_khz, cores, gov ? gov : "",
+            (cpu_uv_applied_steps * 125) / 10, (cpu_uv_applied_steps * 125) % 10);
 }
 
 static void eco_restore_screen_on(void) {
     if (!eco_active) return;
     eco_active = 0;
+    /* Safety Redline #2: Restore stock voltage FIRST before onlining cores & raising freq */
+    cpu_uv_restore_stock();
     cpu_set_online_cores(4);
-    platform_cpu_set_mode(cpu_mode);
-    fprintf(stderr, "[ECO] screen-on restored: 4 cores, cpu_mode=%d\n", (int)cpu_mode);
+    cpu_apply_active_mode();
+    fprintf(stderr, "[ECO] screen-on restored: 4 cores, cpu_mode=%d, uv=-%d.%dmV\n",
+            (int)cpu_mode, (cpu_uv_applied_steps * 125) / 10, (cpu_uv_applied_steps * 125) % 10);
 }
 
 void platform_eco_set_mode(EcoMode mode) {
