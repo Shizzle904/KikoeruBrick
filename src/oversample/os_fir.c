@@ -18,10 +18,10 @@ struct OsFirStage {
     int     taps;
     int     delay_in;
 
-    /* Half-band: M symmetric pairs + center gain */
+    /* Half-band: M symmetric pairs + center gain (64-bit double for -200 dB floor) */
     int     hb_m;
-    float   hb_center;
-    float  *hb_c;
+    double  hb_center;
+    double *hb_c;
 
     /* General 2-phase polyphase (reversed for forward-dot cache locality) */
     int     p0_len;
@@ -68,10 +68,10 @@ OsFirStage *os_fir_create_hb(int taps, double beta, double gain) {
     st->taps = taps;
     st->hb_m = m;
     st->delay_in = m - 1;
-    st->hb_center = (float)h[taps / 2];
+    st->hb_center = h[taps / 2];
     st->hist_len = 2 * m - 1; /* need 2*M samples including current */
 
-    st->hb_c = calloc((size_t)m, sizeof(float));
+    st->hb_c = calloc((size_t)m, sizeof(double));
     st->hist_l = calloc((size_t)st->hist_len, sizeof(float));
     st->hist_r = calloc((size_t)st->hist_len, sizeof(float));
     if (!st->hb_c || !st->hist_l || !st->hist_r) {
@@ -81,7 +81,7 @@ OsFirStage *os_fir_create_hb(int taps, double beta, double gain) {
     }
     /* Even indices of h: h[0], h[2], ..., h[2*m-2] are first M symmetric coefficients */
     for (int j = 0; j < m; j++) {
-        st->hb_c[j] = (float)h[2 * j];
+        st->hb_c[j] = h[2 * j];
     }
     free(h);
     return st;
@@ -177,23 +177,23 @@ int os_fir_process(OsFirStage *st, const float *in_stereo, int in_frames, float 
     if (st->kind == FIR_KIND_HB) {
         const int m = st->hb_m;
         const int span = 2 * m - 1;
-        const float center = st->hb_center;
-        const float *c = st->hb_c;
+        const double center = st->hb_center;
+        const double *c = st->hb_c;
         for (int i = 0; i < in_frames; i++) {
             /* Current sample x[n] is at index (hlen + i); x[n-k] is at (hlen + i - k) */
             const float *pl = wl + hlen + i;
             const float *pr = wr + hlen + i;
-            float sl = 0.0f, sr = 0.0f;
+            double sl = 0.0, sr = 0.0;
             for (int j = 0; j < m; j++) {
-                float cj = c[j];
-                sl += cj * (pl[-j] + pl[-(span - j)]);
-                sr += cj * (pr[-j] + pr[-(span - j)]);
+                double cj = c[j];
+                sl += cj * ((double)pl[-j] + (double)pl[-(span - j)]);
+                sr += cj * ((double)pr[-j] + (double)pr[-(span - j)]);
             }
             int oi = i * 4;
-            out_stereo[oi + 0] = sl;
-            out_stereo[oi + 1] = sr;
-            out_stereo[oi + 2] = center * pl[-(m - 1)];
-            out_stereo[oi + 3] = center * pr[-(m - 1)];
+            out_stereo[oi + 0] = (float)sl;
+            out_stereo[oi + 1] = (float)sr;
+            out_stereo[oi + 2] = (float)(center * (double)pl[-(m - 1)]);
+            out_stereo[oi + 3] = (float)(center * (double)pr[-(m - 1)]);
         }
     } else {
         const int p0_len = st->p0_len;

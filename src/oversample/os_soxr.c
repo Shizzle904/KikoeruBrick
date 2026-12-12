@@ -1,7 +1,8 @@
 /*
- * Decoupled libsoxr 32-bit VHQ oversampling backend:
- * - SOXR_32_BITQ (64-bit internal double precision, ~190 dB stopband attenuation)
- * - Supports Linear Phase (reference transparent) and Intermediate Phase (ultra-short pre-ringing)
+ * Direction A: Decoupled libsoxr 33-bit VHQ Ultra-Steep oversampling backend:
+ * - SOXR_32_BITQ + precision = 33.0 (~198 dB stopband, 64-bit internal double math)
+ * - passband_end = 0.99 (preserves 20 Hz - 21.8 kHz flat with razor-sharp Nyquist cutoff)
+ * - Supports Linear Phase (50%) and Intermediate Phase (25%, ultra-short pre-ringing)
  */
 #include "os_internal.h"
 #include <soxr.h>
@@ -31,11 +32,11 @@ OsSoxr *os_soxr_create(int factor, int phase_mode, double gain) {
 
     soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
     soxr_quality_spec_t q = soxr_quality_spec(recipe, 0);
-    /* Preserve full 20 Hz - 20.9 kHz passband while attaining full stopband by Nyquist */
-    q.passband_end = 0.95;
+    /* Push libsoxr to its maximum 33-bit double-precision accuracy & 99% steep passband */
+    q.precision = 33.0;
+    q.passband_end = 0.99;
     q.stopband_begin = 1.0;
 
-    /* Single-threaded inside decoder thread (no OpenMP thread pool overhead) */
     soxr_runtime_spec_t rt = soxr_runtime_spec(1);
 
     soxr_error_t err = NULL;

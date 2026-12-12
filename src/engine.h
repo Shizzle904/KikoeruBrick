@@ -3,9 +3,14 @@
 
 #include "oversample/os_engine.h"
 
-#define ENGINE_DAC_FMT_S16  (1u << 0)
-#define ENGINE_DAC_FMT_S24  (1u << 1)
-#define ENGINE_DAC_FMT_S32  (1u << 2)
+#define ENGINE_DAC_FMT_S16        (1u << 0)
+#define ENGINE_DAC_FMT_S24        (1u << 1)
+#define ENGINE_DAC_FMT_S32        (1u << 2)
+#define ENGINE_DAC_FMT_DSD_U32_BE (1u << 3)
+#define ENGINE_DAC_FMT_DSD_U32_LE (1u << 4)
+#define ENGINE_DAC_FMT_DSD_U16_BE (1u << 5)
+#define ENGINE_DAC_FMT_DSD_U16_LE (1u << 6)
+#define ENGINE_DAC_FMT_DSD_USBRAW (1u << 8)
 
 typedef struct {
     int work_id;
@@ -36,11 +41,13 @@ typedef struct {
     int          native_rate;         /* 1 = match track native rate against supported_rates */
     int          supported_rates[16];
     int          num_supported_rates;
-    unsigned int dac_fmt_mask;        /* ENGINE_DAC_FMT_S16 | S24 | S32 */
+    unsigned int dac_fmt_mask;        /* ENGINE_DAC_FMT_* (PCM + Native DSD) */
+    int          max_native_dsd_osr;  /* 0 = none, 64 / 128 / 256 */
     int          sw_vol_fallback;     /* 1 = DAC uses software volume (disables DoP) */
     OsAlgo       oversample_algo;     /* Decoupled SoC oversampling algorithm */
     OsMult       oversample_mult;     /* Target PCM multiplier (2x / 4x / Max) */
-    int          oversample_headroom; /* 1 = -1.5 dB ISP clipping headroom */
+    OsDsdMode    oversample_dsd_mode; /* OS_DSD_MODE_NATIVE (default) / OS_DSD_MODE_DOP */
+    int          oversample_headroom; /* OsHeadroomMode: 0=off, 1=static -1.5dB, 2=dynamic True-Peak */
 } EngineAudioConfig;
 
 typedef struct {
@@ -52,8 +59,9 @@ typedef struct {
     int    direct_hw;           /* 1 = direct hw:N,0, 0 = plughw/default */
     int    is_float;            /* 1 = 32-bit float, 0 = integer PCM */
     OsAlgo os_algo;             /* Active oversampling algorithm on current track */
-    int    os_factor;           /* Active oversampling factor (1,2,4,8,64,128) */
+    int    os_factor;           /* Active oversampling factor (1,2,4,8,64,128,256) */
     int    os_is_dop;           /* 1 = active DoP DSD stream */
+    int    os_is_native_dsd;    /* 1 = active ALSA direct Native DSD stream */
     int    playing_valid;       /* 1 if a track is currently loaded */
     char   src_codec[16];       /* Probed source format: WAV/FLAC/MP3/OPUS/AAC/STREAM */
     int    src_sample_rate;     /* Probed native track sample rate (Hz, 0 if unknown) */

@@ -64,7 +64,9 @@ enum {
     HWPOP_ECO  = 201,
     HWPOP_CPU  = 202,
     HWPOP_UV   = 203,
-    HWPOP_MULT = 204
+    HWPOP_MULT = 204,
+    HWPOP_HR   = 205,
+    HWPOP_DSD  = 206
 };
 
 static void fmt_rate_khz(int hz, char *out, size_t n) {
@@ -98,8 +100,8 @@ static int os_check_tier_deficit(OsAlgo algo, CpuMode *out_cpu, EcoMode *out_eco
     EcoMode want_eco = cur_eco;
     int need_cpu = 0, need_eco = 0;
 
-    if (algo != OS_ALGO_OFF && m->is_dsd && m->min_cpu_mhz > 0) {
-        if (cur_cpu != CPU_MODE_DEFAULT && cpu_mode_effective_mhz(cur_cpu) < m->min_cpu_mhz) {
+    if (algo != OS_ALGO_OFF && m->min_cpu_mhz > 0) {
+        if (cpu_mode_effective_mhz(cur_cpu) < m->min_cpu_mhz) {
             CpuMode rec = (CpuMode)m->rec_cpu_mode;
             if ((int)rec >= 0 && rec < CPU_MODE_COUNT) {
                 want_cpu = rec;
@@ -122,10 +124,10 @@ static int os_check_tier_deficit(OsAlgo algo, CpuMode *out_cpu, EcoMode *out_eco
 
 static SDL_Color tier_accent_color(OsTier tier) {
     switch (tier) {
-    case OS_TIER_MID:      return HW_ACCENT;
-    case OS_TIER_HIGH:     return HW_BLUE;
-    case OS_TIER_FLAGSHIP: return HW_PURP;
-    default:               return HW_GRAY;
+    case OS_TIER_PCM_FAST:  return HW_ACCENT;
+    case OS_TIER_PCM_ULTRA: return HW_BLUE;
+    case OS_TIER_DSD:       return HW_PURP;
+    default:                return HW_GRAY;
     }
 }
 
@@ -200,13 +202,19 @@ static void picker_ensure_visible(void) {
 static void picker_open_for_current(void) {
     OsAlgo cur_algo = OS_ALGO_OFF;
     if (g_cb.get_os_cfg) g_cb.get_os_cfg(&cur_algo, NULL, NULL);
+    UsbLinkState ust;
+    usbaudio_link_get_state(&ust);
 
     g_picker_nrows = 0;
     int cur_row = -1;
     for (int t = 0; t < OS_TIER_COUNT; t++) {
         int has_any = 0;
         for (int a = 0; a < OS_ALGO_COUNT; a++) {
-            if (os_algo_meta((OsAlgo)a)->tier == (OsTier)t) { has_any = 1; break; }
+            if (os_algo_meta((OsAlgo)a)->tier == (OsTier)t &&
+                os_algo_available_for_dac((OsAlgo)a, ust.dac_fmt_mask, ust.max_native_dsd_osr)) {
+                has_any = 1;
+                break;
+            }
         }
         if (!has_any) continue;
         if (g_picker_nrows < PICKER_MAX_ROWS) {
@@ -214,6 +222,7 @@ static void picker_open_for_current(void) {
         }
         for (int a = 0; a < OS_ALGO_COUNT; a++) {
             if (os_algo_meta((OsAlgo)a)->tier != (OsTier)t) continue;
+            if (!os_algo_available_for_dac((OsAlgo)a, ust.dac_fmt_mask, ust.max_native_dsd_osr)) continue;
             if (g_picker_nrows < PICKER_MAX_ROWS) {
                 if ((OsAlgo)a == cur_algo) cur_row = g_picker_nrows;
                 g_picker_rows[g_picker_nrows++] = (PickerRow){ 0, (OsTier)t, (OsAlgo)a };
@@ -399,7 +408,12 @@ static void draw_tab_oversample(void) {
         char sr_in[24], sr_out[24];
         fmt_rate_khz(ainfo.src_sample_rate > 0 ? ainfo.src_sample_rate : 44100, sr_in, sizeof(sr_in));
         fmt_rate_khz(ainfo.sample_rate, sr_out, sizeof(sr_out));
-        if (ainfo.os_is_dop) {
+        if (ainfo.os_is_native_dsd) {
+            const char *dsd_tag = (ainfo.os_factor >= 256) ? "DSD256"
+                                : (ainfo.os_factor >= 128) ? "DSD128" : "DSD64";
+            snprintf(l1, sizeof(l1), "实时链路: %s %s  \xE2\x86\x92  Native %s (%s hw 直驱)",
+                     ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in, dsd_tag, sr_out);
+        } else if (ainfo.os_is_dop) {
             snprintf(l1, sizeof(l1), "实时链路: %s %s  \xE2\x86\x92  DoP %s (%s %d-bit%s)",
                      ainfo.src_codec[0] ? ainfo.src_codec : "PCM", sr_in,
                      ainfo.os_factor == 128 ? "DSD128" : "DSD64", sr_out,
@@ -422,49 +436,72 @@ static void draw_tab_oversample(void) {
                  ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio");
     }
 
-    snprintf(l2, sizeof(l2), "当前性能: 亮屏 %s · 息屏 %s",
-             platform_cpu_mode_label(platform_cpu_get_mode()),
-             platform_eco_mode_label(platform_eco_get_mode()));
+    if (ust.connected && ust.max_native_dsd_osr > 0) {
+        snprintf(l2, sizeof(l2), "性能: 亮屏 %s · 息屏 %s · 小尾巴支持 Native DSD%d",
+                 platform_cpu_mode_label(platform_cpu_get_mode()),
+                 platform_eco_mode_label(platform_eco_get_mode()),
+                 ust.max_native_dsd_osr);
+    } else {
+        snprintf(l2, sizeof(l2), "当前性能: 亮屏 %s · 息屏 %s · 小尾巴 DSD: DoP",
+                 platform_cpu_mode_label(platform_cpu_get_mode()),
+                 platform_eco_mode_label(platform_eco_get_mode()));
+    }
 
-    if (m->is_dsd && ust.sw_vol_fallback) {
+    if (m->is_dsd && ust.sw_vol_fallback && ust.max_native_dsd_osr < m->dsd_osr) {
         snprintf(l3, sizeof(l3), "⚠ 当前 DAC 为软件音量模式，已自动回退 PCM 以保护 DoP 信号");
-    } else if (m->is_dsd && ainfo.using_usb && ainfo.hw_bit_depth > 0 && ainfo.hw_bit_depth < 24) {
+    } else if (m->is_dsd && !ainfo.os_is_native_dsd && ainfo.using_usb && ainfo.hw_bit_depth > 0 && ainfo.hw_bit_depth < 24) {
         snprintf(l3, sizeof(l3), "⚠ DAC 实际硬件位深不足 24-bit，已安全拦截 DoP 输出");
     } else if (deficit) {
-        snprintf(l3, sizeof(l3), "⚠ DSD 建议 >= %d MHz / %s，建议提升性能档位防掉帧",
+        snprintf(l3, sizeof(l3), "⚠ 实测建议 >= %d MHz / 息屏 <= %s，按下方提升档位防爆音",
                  m->min_cpu_mhz, platform_eco_mode_label((EcoMode)m->max_eco_mode));
-    } else if (m->is_dsd) {
-        snprintf(l3, sizeof(l3), "档位状态: 满足 DSD 建议算力 (建议 >= %d MHz · 息屏 <= %s)",
+    } else if (m->min_cpu_mhz > 0) {
+        snprintf(l3, sizeof(l3), "档位状态: 满足实测最低算力 (>= %d MHz · 息屏 <= %s)",
                  m->min_cpu_mhz, platform_eco_mode_label((EcoMode)m->max_eco_mode));
     } else if (cur_algo != OS_ALGO_OFF) {
-        snprintf(l3, sizeof(l3), "档位状态: PCM 超采样无频率限制，全性能/省电档位通用");
+        snprintf(l3, sizeof(l3), "档位状态: 实测 408M·2C 极省全兼容，任意频率/息屏档位零爆音");
     } else {
         snprintf(l3, sizeof(l3), "档位状态: 原生直通模式，零额外算力开销");
     }
 
-    ui_draw_text(F_S,  l1, 48, 134, WIN_W - 96, ALIGN_LEFT, ainfo.os_is_dop ? HW_PURP : (ainfo.using_usb ? HW_ACCENT : HW_GRAY));
+    ui_draw_text(F_S,  l1, 48, 134, WIN_W - 96, ALIGN_LEFT, (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? HW_PURP : (ainfo.using_usb ? HW_ACCENT : HW_GRAY));
     ui_draw_text(F_XS, l2, 48, 170, WIN_W - 96, ALIGN_LEFT, HW_WHITE);
     ui_draw_text(F_XS, l3, 48, 198, WIN_W - 96, ALIGN_LEFT, (deficit || (m->is_dsd && ust.sw_vol_fallback)) ? HW_WARN : HW_GRAY);
 
     /* 4 Configurable Rows (y = 240..492) */
     const char *names[4] = {
         "超采样滤波算法 (按 A 列表选择)",
-        "PCM 目标超采样倍率",
+        m->is_dsd ? "DSD 传输模式 (原生 / DoP)" : "PCM 目标超采样倍率",
         "ISP 样本间防削波裕量",
         "当前算法算力要求与调频"
     };
     char vals[4][128];
     snprintf(vals[0], sizeof(vals[0]), "[%s] %s  \xE2\x80\xBA", m->tier_zh, m->name_zh);
     if (m->is_dsd) {
-        snprintf(vals[1], sizeof(vals[1]), "%s",
-                 (cur_algo == OS_ALGO_DSD128) ? "固定 DSD128 (352.8k DoP)" : "固定 DSD64 (176.4k DoP)");
+        OsDsdMode cur_dsd = g_cb.get_os_dsd_mode ? g_cb.get_os_dsd_mode() : OS_DSD_MODE_NATIVE;
+        int is_usbraw = ((ust.dac_fmt_mask & USBLINK_FMT_DSD_USBRAW) != 0u);
+        int dac_has_nat = (ust.max_native_dsd_osr >= m->dsd_osr);
+        if (m->requires_native) {
+            snprintf(vals[1], sizeof(vals[1]),
+                     is_usbraw ? "原生 Native DSD%d (USB 直通 · 必选)" : "原生 Native DSD%d (hw 直驱 · 必选)",
+                     m->dsd_osr);
+        } else if (dac_has_nat) {
+            if (cur_dsd == OS_DSD_MODE_DOP) {
+                snprintf(vals[1], sizeof(vals[1]), "DoP v1.1 (DSD%d · ALSA)  \xE2\x80\xBA", m->dsd_osr);
+            } else {
+                snprintf(vals[1], sizeof(vals[1]),
+                         is_usbraw ? "原生 Native DSD%d (USB 直通)  \xE2\x80\xBA" : "原生 Native DSD%d (hw 直驱)  \xE2\x80\xBA",
+                         m->dsd_osr);
+            }
+        } else {
+            snprintf(vals[1], sizeof(vals[1]), "DoP v1.1 (当前 DAC 无原生 DSD)");
+        }
         snprintf(vals[2], sizeof(vals[2]), "固定 SACD -6.0 dB (SDM安全)");
     } else if (cur_algo == OS_ALGO_OFF) {
         snprintf(vals[1], sizeof(vals[1]), "原生 1x (未开启)");
-        snprintf(vals[2], sizeof(vals[2]), "%s", cur_hr ? "开启 (-1.5 dB)" : "关闭 (0 dB)");
+        snprintf(vals[2], sizeof(vals[2]), "%s  \xE2\x80\xBA", os_headroom_label((OsHeadroomMode)cur_hr, 1));
     } else {
         snprintf(vals[1], sizeof(vals[1]), "%s  \xE2\x80\xBA", os_mult_label(cur_mult, 1));
-        snprintf(vals[2], sizeof(vals[2]), "%s", cur_hr ? "自动 -1.5 dB (防削波)" : "关闭 (0 dB 原响度)");
+        snprintf(vals[2], sizeof(vals[2]), "%s  \xE2\x80\xBA", os_headroom_label((OsHeadroomMode)cur_hr, 1));
     }
     snprintf(vals[3], sizeof(vals[3]), "%s",
              deficit ? "按 A 一键提升至推荐档位 \xE2\x80\xBA" : "按 A 前往「电源与性能」细调 \xE2\x80\xBA");
@@ -559,8 +596,10 @@ static void draw_picker_modal(void) {
     ui_round_outline(mx, my, mw, mh, 16, 2, HW_ACCENT);
 
     ui_draw_text(F_M, "选择超采样滤波算法 (按算力档位分类)", mx + 26, my + 16, 620, ALIGN_LEFT, HW_WHITE);
+    int n_avail = 0;
+    for (int i = 0; i < g_picker_nrows; i++) if (!g_picker_rows[i].is_header) n_avail++;
     char cnt_s[48];
-    snprintf(cnt_s, sizeof(cnt_s), "共 %d 种 · L1/R1 切组", OS_ALGO_COUNT);
+    snprintf(cnt_s, sizeof(cnt_s), "共 %d 种 · L1/R1 切组", n_avail);
     ui_draw_text(F_XS, cnt_s, mx + mw - 26, my + 22, 240, ALIGN_RIGHT, HW_GRAY);
     ui_fill(mx + 22, my + 58, mw - 44, 1, (SDL_Color){ 48, 56, 78, 255 });
 
@@ -600,13 +639,13 @@ static void draw_picker_modal(void) {
             char right[128];
             if (am->id == OS_ALGO_OFF) {
                 snprintf(right, sizeof(right), "零算力 · Bit-Exact");
-            } else if (!am->is_dsd) {
-                snprintf(right, sizeof(right), "全档位可用 · 无频率限制");
+            } else if (am->min_cpu_mhz == 0) {
+                snprintf(right, sizeof(right), "408M 极省全兼容 · 零爆音");
             } else if (def) {
-                snprintf(right, sizeof(right), "⚠ 建议 >=%dM · 息屏<=%s",
+                snprintf(right, sizeof(right), "⚠ 实测 >=%dM · 息屏<=%s",
                          am->min_cpu_mhz, platform_eco_mode_label((EcoMode)am->max_eco_mode));
             } else {
-                snprintf(right, sizeof(right), "建议 >=%dM · 息屏<=%s",
+                snprintf(right, sizeof(right), "实测 >=%dM · 息屏<=%s",
                          am->min_cpu_mhz, platform_eco_mode_label((EcoMode)am->max_eco_mode));
             }
             ui_draw_text(F_XS, right, list_x + list_w - 16, ry + 2 + (42 - fh_xs) / 2, 460, ALIGN_RIGHT,
@@ -809,11 +848,35 @@ void scr_hw_handle_dir(int bt) {
             if (g_cb.get_os_cfg) g_cb.get_os_cfg(&cur_algo, &cur_mult, &cur_hr);
             int row = g_hw_sel[HW_TAB_OS];
             if (row == 0) {
-                OsAlgo next = (OsAlgo)(((int)cur_algo + d + OS_ALGO_COUNT) % OS_ALGO_COUNT);
-                try_select_os_algo(next);
+                UsbLinkState ust;
+                usbaudio_link_get_state(&ust);
+                int nxt = (int)cur_algo;
+                for (int step = 0; step < OS_ALGO_COUNT; step++) {
+                    nxt = (nxt + d + OS_ALGO_COUNT) % OS_ALGO_COUNT;
+                    if (os_algo_available_for_dac((OsAlgo)nxt, ust.dac_fmt_mask, ust.max_native_dsd_osr)) {
+                        try_select_os_algo((OsAlgo)nxt);
+                        break;
+                    }
+                }
             } else if (row == 1) {
-                if (cur_algo == OS_ALGO_OFF || os_algo_meta(cur_algo)->is_dsd) {
-                    if (g_cb.show_toast) g_cb.show_toast("仅 PCM 超采样模式可调倍率");
+                const OsAlgoMeta *am = os_algo_meta(cur_algo);
+                if (am->is_dsd) {
+                    if (am->requires_native) {
+                        if (g_cb.show_toast) g_cb.show_toast("DSD256 仅支持原生 Native 直通 (DoP 需 705.6kHz)");
+                        return;
+                    }
+                    OsDsdMode cur_dsd = g_cb.get_os_dsd_mode ? g_cb.get_os_dsd_mode() : OS_DSD_MODE_NATIVE;
+                    OsDsdMode nxt_dsd = (OsDsdMode)(((int)cur_dsd + d + OS_DSD_MODE_COUNT) % OS_DSD_MODE_COUNT);
+                    if (g_cb.set_os_dsd_mode) g_cb.set_os_dsd_mode(nxt_dsd);
+                    if (g_cb.settings_save) g_cb.settings_save();
+                    if (g_cb.apply_usb_audio_route) g_cb.apply_usb_audio_route(0);
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "DSD 传输模式: %s", os_dsd_mode_label(nxt_dsd, 1));
+                    if (g_cb.show_toast) g_cb.show_toast(msg);
+                    return;
+                }
+                if (cur_algo == OS_ALGO_OFF) {
+                    if (g_cb.show_toast) g_cb.show_toast("请先选择 PCM 超采样算法");
                     return;
                 }
                 OsMult next = (OsMult)(((int)cur_mult + d + OS_MULT_COUNT) % OS_MULT_COUNT);
@@ -828,11 +891,13 @@ void scr_hw_handle_dir(int bt) {
                     if (g_cb.show_toast) g_cb.show_toast("DSD 模式固定使用 SACD -6 dB 安全裕量");
                     return;
                 }
-                cur_hr = !cur_hr;
-                if (g_cb.set_os_cfg) g_cb.set_os_cfg(cur_algo, cur_mult, cur_hr);
+                int next_hr = (cur_hr + d + OS_HR_COUNT) % OS_HR_COUNT;
+                if (g_cb.set_os_cfg) g_cb.set_os_cfg(cur_algo, cur_mult, next_hr);
                 if (g_cb.settings_save) g_cb.settings_save();
                 if (g_cb.apply_usb_audio_route) g_cb.apply_usb_audio_route(0);
-                if (g_cb.show_toast) g_cb.show_toast(cur_hr ? "防削波裕量: -1.5 dB" : "防削波裕量: 关闭 (0 dB)");
+                char msg[96];
+                snprintf(msg, sizeof(msg), "ISP 防削波: %s", os_headroom_label((OsHeadroomMode)next_hr, 1));
+                if (g_cb.show_toast) g_cb.show_toast(msg);
             }
         }
     }
@@ -893,15 +958,33 @@ void scr_hw_handle_press(int bt) {
         if (row == 0) {
             picker_open_for_current();
         } else if (row == 1) {
-            if (cur_algo == OS_ALGO_OFF || os_algo_meta(cur_algo)->is_dsd) {
-                if (g_cb.show_toast) g_cb.show_toast("仅 PCM 超采样模式可调倍率");
+            const OsAlgoMeta *am = os_algo_meta(cur_algo);
+            if (am->is_dsd) {
+                if (am->requires_native) {
+                    if (g_cb.show_toast) g_cb.show_toast("DSD256 仅支持原生 Native 直通 (DoP 需 705.6kHz)");
+                    return;
+                }
+                OsDsdMode cur_dsd = g_cb.get_os_dsd_mode ? g_cb.get_os_dsd_mode() : OS_DSD_MODE_NATIVE;
+                const char *opts[OS_DSD_MODE_COUNT];
+                for (int i = 0; i < OS_DSD_MODE_COUNT; i++) opts[i] = os_dsd_mode_label((OsDsdMode)i, 1);
+                opt_popup_open(HWPOP_DSD, "DSD 传输模式", opts, OS_DSD_MODE_COUNT, (int)cur_dsd);
+                return;
+            }
+            if (cur_algo == OS_ALGO_OFF) {
+                if (g_cb.show_toast) g_cb.show_toast("请先选择 PCM 超采样算法");
                 return;
             }
             const char *opts[OS_MULT_COUNT];
             for (int i = 0; i < OS_MULT_COUNT; i++) opts[i] = os_mult_label((OsMult)i, 1);
             opt_popup_open(HWPOP_MULT, "PCM 目标超采样倍率", opts, OS_MULT_COUNT, (int)cur_mult);
         } else if (row == 2) {
-            scr_hw_handle_dir(BT_RIGHT);
+            if (os_algo_meta(cur_algo)->is_dsd) {
+                if (g_cb.show_toast) g_cb.show_toast("DSD 模式固定使用 SACD -6 dB 安全裕量");
+                return;
+            }
+            const char *opts[OS_HR_COUNT];
+            for (int i = 0; i < OS_HR_COUNT; i++) opts[i] = os_headroom_label((OsHeadroomMode)i, 1);
+            opt_popup_open(HWPOP_HR, "ISP 样本间防削波模式", opts, OS_HR_COUNT, cur_hr);
         } else if (row == 3) {
             CpuMode wc; EcoMode we; int nc = 0, ne = 0;
             if (os_check_tier_deficit(cur_algo, &wc, &we, &nc, &ne)) {
@@ -955,12 +1038,36 @@ int scr_hw_handle_popup_result(int tag, int picked) {
         if (picked >= 0 && picked < OS_MULT_COUNT) {
             OsAlgo cur_algo = OS_ALGO_OFF;
             OsMult cur_mult = OS_MULT_MAX;
-            int cur_hr = 1;
+            int cur_hr = OS_HR_TRUE_PEAK;
             if (g_cb.get_os_cfg) g_cb.get_os_cfg(&cur_algo, &cur_mult, &cur_hr);
             if (g_cb.set_os_cfg) g_cb.set_os_cfg(cur_algo, (OsMult)picked, cur_hr);
             if (g_cb.settings_save) g_cb.settings_save();
             if (g_cb.apply_usb_audio_route) g_cb.apply_usb_audio_route(0);
             snprintf(msg, sizeof(msg), "超采样倍率: %s", os_mult_label((OsMult)picked, 1));
+            if (g_cb.show_toast) g_cb.show_toast(msg);
+        }
+        return 1;
+    }
+    if (tag == HWPOP_DSD) {
+        if (picked >= 0 && picked < OS_DSD_MODE_COUNT) {
+            if (g_cb.set_os_dsd_mode) g_cb.set_os_dsd_mode((OsDsdMode)picked);
+            if (g_cb.settings_save) g_cb.settings_save();
+            if (g_cb.apply_usb_audio_route) g_cb.apply_usb_audio_route(0);
+            snprintf(msg, sizeof(msg), "DSD 传输模式: %s", os_dsd_mode_label((OsDsdMode)picked, 1));
+            if (g_cb.show_toast) g_cb.show_toast(msg);
+        }
+        return 1;
+    }
+    if (tag == HWPOP_HR) {
+        if (picked >= 0 && picked < OS_HR_COUNT) {
+            OsAlgo cur_algo = OS_ALGO_OFF;
+            OsMult cur_mult = OS_MULT_MAX;
+            int cur_hr = OS_HR_TRUE_PEAK;
+            if (g_cb.get_os_cfg) g_cb.get_os_cfg(&cur_algo, &cur_mult, &cur_hr);
+            if (g_cb.set_os_cfg) g_cb.set_os_cfg(cur_algo, cur_mult, picked);
+            if (g_cb.settings_save) g_cb.settings_save();
+            if (g_cb.apply_usb_audio_route) g_cb.apply_usb_audio_route(0);
+            snprintf(msg, sizeof(msg), "ISP 防削波: %s", os_headroom_label((OsHeadroomMode)picked, 1));
             if (g_cb.show_toast) g_cb.show_toast(msg);
         }
         return 1;

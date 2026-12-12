@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include "engine.h"
 #include "http.h"
+#include "oversample/os_alsa_dsd.h"
+#include "oversample/os_dither.h"
 
 #include <SDL.h>
 #include <dirent.h>
@@ -55,9 +57,11 @@ typedef struct {
     int     api_track_index;
     double  dur;
     double  offset;
-    int     is_dop;
-    OsAlgo  os_algo;
-    int     os_factor;
+    int          is_dop;
+    int          is_native_dsd;
+    unsigned int native_dsd_fmt;
+    OsAlgo       os_algo;
+    int          os_factor;
 } Mark;
 
 static uint8_t *ring_buf = NULL;
@@ -80,6 +84,7 @@ static SDL_AudioFormat out_format          = AUDIO_S16SYS;
 static int             out_bytes_per_frame = 4;
 static int             out_hw_bits         = 16;
 static int             out_direct_hw       = 0;
+static unsigned int    out_native_dsd_fmt  = 0u;
 static int             ring_cap_frames     = RING_CAP_FRAMES;
 static int             ring_wake_low       = (RING_CAP_FRAMES / 2);
 static SrcAudioMeta    last_src_meta;
@@ -121,7 +126,9 @@ static Mark cur;
 static int  cur_valid;
 
 static SDL_AudioDeviceID dev;
+static OsAlsaDsdDev     *dsd_dev;
 static int               dev_paused;
+static OsDitherState     dither_st;
 static Uint32            pause_since_ms;
 static pthread_t         dec_thr;
 static int               thr_started;
@@ -164,6 +171,10 @@ static int               cache_thr_active;
 static void ensure_audio_resumed(void) {
     pthread_mutex_lock(&dev_mu);
     pause_since_ms = 0;
+    if (dsd_dev && dev_paused) {
+        os_alsa_dsd_pause(dsd_dev, 0);
+        dev_paused = 0;
+    }
     if (dev && dev_paused) {
         SDL_PauseAudioDevice(dev, 0);
         dev_paused = 0;
@@ -356,7 +367,7 @@ static void probe_audio_file_meta(const char *path, const char *title_hint, doub
  * so we NEVER mistake a silently downgraded S16_LE stream for 24/32-bit (DoP safety). */
 static int probe_procfs_hw_bits(int card_index, char *fmt_out, size_t fmt_sz) {
     if (fmt_out && fmt_sz > 0) fmt_out[0] = '\0';
-    if (card_index < 1) return 0;
+    if (card_index < 0) return 0;
     char path[96];
     snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", card_index);
     FILE *fp = fopen(path, "re");
@@ -387,19 +398,20 @@ static int probe_procfs_hw_bits(int card_index, char *fmt_out, size_t fmt_sz) {
 
 static void plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_plan) {
     if (!out_plan) return;
+    memset(out_plan, 0, sizeof(*out_plan));
     if (!cfg || !cfg->use_usb || cfg->num_supported_rates <= 0) {
         out_plan->target_rate = DEFAULT_OUT_RATE;
         out_plan->swr_rate = DEFAULT_OUT_RATE;
         out_plan->factor = 1;
-        out_plan->is_dop = 0;
         out_plan->eff_algo = OS_ALGO_OFF;
         return;
     }
     unsigned int eff_mask = cfg->hi_res_32bit ? cfg->dac_fmt_mask : ENGINE_DAC_FMT_S16;
-    os_plan_target(src_rate, cfg->oversample_algo, cfg->oversample_mult,
-                   cfg->supported_rates, cfg->num_supported_rates,
-                   eff_mask, cfg->sw_vol_fallback,
-                   cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
+    int eff_dsd_osr = cfg->hi_res_32bit ? cfg->max_native_dsd_osr : 0;
+    os_plan_target_ex(src_rate, cfg->oversample_algo, cfg->oversample_mult, cfg->oversample_dsd_mode,
+                      cfg->supported_rates, cfg->num_supported_rates,
+                      eff_mask, eff_dsd_osr, cfg->sw_vol_fallback,
+                      cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
 }
 
 static void audio_cb(void *ud, Uint8 *stream, int len);
@@ -433,9 +445,15 @@ static SDL_AudioDeviceID open_sdl_with_audiodev(const char *audiodev,
     return opened;
 }
 
-static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target_rate, int start_paused) {
+static int open_audio_device_locked(const EngineAudioConfig *cfg, int target_rate,
+                                    unsigned int native_dsd_fmt, int start_paused) {
     /* dev_mu MUST be held; mu MUST NOT be held */
-    int had_dev = (dev != 0);
+    int had_dev = (dev != 0 || dsd_dev != NULL);
+    if (dsd_dev) {
+        os_alsa_dsd_close(dsd_dev);
+        dsd_dev = NULL;
+        dev_paused = 0;
+    }
     if (dev) {
         SDL_PauseAudioDevice(dev, 1);
         SDL_CloseAudioDevice(dev);
@@ -443,13 +461,73 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
         dev_paused = 0;
     }
 
-    int use_usb = (cfg && cfg->use_usb && cfg->card_index >= 1);
+    int use_usb = (cfg && cfg->use_usb && cfg->card_index >= 0);
     if (had_dev && use_usb) {
         /* Allow sunxi-ehci / snd-usb-audio URB teardown & UAC2 clock settle on rate/altset switch */
-        usleep(30000);
+        usleep(35000);
     }
 
     int rate = (target_rate >= 8000 && target_rate <= 384000) ? target_rate : DEFAULT_OUT_RATE;
+
+    /* Priority 1: Direct ALSA Native DSD (hw:N,0 DSD_U32_BE/LE / DSD_U16_BE/LE) */
+    if (use_usb && native_dsd_fmt != 0u) {
+        OsAlsaDsdDev *dsd = NULL;
+        for (int attempt = 0; attempt < 2 && !dsd; attempt++) {
+            if (attempt > 0) usleep(60000);
+            dsd = os_alsa_dsd_open(cfg->card_index, native_dsd_fmt, rate, audio_cb, NULL);
+        }
+        if (dsd) {
+            int bpf = os_alsa_dsd_bytes_per_frame(dsd);
+            int new_rate = os_alsa_dsd_rate(dsd);
+            int need_cb_frames = 16384;
+            if (need_cb_frames > cb_f32_cap) {
+                float *nb = realloc(cb_f32_buf, (size_t)need_cb_frames * (size_t)RING_BPF);
+                if (!nb) {
+                    os_alsa_dsd_close(dsd);
+                    return -1;
+                }
+                cb_f32_buf = nb;
+                cb_f32_cap = need_cb_frames;
+            }
+            pthread_mutex_lock(&mu);
+            if (cur_valid && out_rate > 0) {
+                double el = cur.offset + (double)(rd_pos - cur.frame) / (double)out_rate;
+                if (el < 0.0) el = 0.0;
+                if (cur.dur > 0.0 && el > cur.dur) el = cur.dur;
+                cur.offset = el;
+                cur.frame = 0;
+            }
+            cur.is_dop = 0;
+            cur.is_native_dsd = 0;
+            cur.native_dsd_fmt = 0u;
+            cur.os_algo = OS_ALGO_OFF;
+            cur.os_factor = 1;
+            out_rate = new_rate;
+            out_format = AUDIO_S32SYS;
+            out_bytes_per_frame = bpf;
+            out_hw_bits = 1;
+            out_direct_hw = 1;
+            out_native_dsd_fmt = native_dsd_fmt;
+            ring_cap_frames = RING_CAP_FRAMES;
+            ring_wake_low = RING_CAP_FRAMES * 3 / 4;
+            rd_pos = 0;
+            wr_pos = 0;
+            nmarks = 0;
+            os_dither_reset(&dither_st);
+            pthread_mutex_unlock(&mu);
+
+            dsd_dev = dsd;
+            os_alsa_dsd_pause(dsd_dev, start_paused ? 1 : 0);
+            dev_paused = start_paused ? 1 : 0;
+            pause_since_ms = 0;
+            fprintf(stderr, "[ENGINE] ALSA Native DSD opened: hw:%d,0 fmt=0x%x rate=%d bpf=%d\n",
+                    cfg->card_index, native_dsd_fmt, new_rate, bpf);
+            return 0;
+        }
+        fprintf(stderr, "[ENGINE] WARN: Native DSD open failed (card=%d fmt=0x%x rate=%d) -> fallback SDL\n",
+                cfg->card_index, native_dsd_fmt, rate);
+        usleep(30000);
+    }
     /* Keep ~92 ms per ALSA period (~185 ms 2-period buffer) across ALL sample rates up to 384 kHz */
     uint16_t want_samples = (rate >= 352800) ? 32768
                           : (rate >= 176400) ? 16384
@@ -571,6 +649,8 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
     /* Clear stale DoP / oversampling flags on every device reopen so callback never emits
      * bogus DoP idle markers onto a freshly opened PCM stream (prevents DAC mute/lockup). */
     cur.is_dop = 0;
+    cur.is_native_dsd = 0;
+    cur.native_dsd_fmt = 0u;
     cur.os_algo = OS_ALGO_OFF;
     cur.os_factor = 1;
     out_rate = new_rate;
@@ -578,6 +658,8 @@ static int open_sdl_audio_device_locked(const EngineAudioConfig *cfg, int target
     out_bytes_per_frame = bpf;
     out_hw_bits = hw_bits;
     out_direct_hw = direct_hw;
+    out_native_dsd_fmt = 0u;
+    os_dither_reset(&dither_st);
     ring_cap_frames = RING_CAP_FRAMES;
     ring_wake_low = (new_rate >= 176400) ? (RING_CAP_FRAMES * 3 / 4) : (RING_CAP_FRAMES / 2);
     if (!use_usb) {
@@ -979,22 +1061,7 @@ static void wait_space(int ms) { /* mu must be held */
     pthread_cond_timedwait(&cv_space, &mu, &ts);
 }
 
-/* ---------- SDL audio callback (single-pass lossless quantizer + TPDF dither + DoP passthrough) ---------- */
-
-static inline uint32_t dsp_xorshift32(uint32_t *state) {
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    return x;
-}
-
-static inline double dsp_tpdf_lsb(uint32_t *rng) {
-    double r1 = (double)(dsp_xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
-    double r2 = (double)(dsp_xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
-    return r1 - r2;
-}
+/* ---------- Audio callback (Lipshitz 5-tap Psychoacoustic Dither + DoP & Native DSD passthrough) ---------- */
 
 /* Transparent safety limiter: 0.0% distortion for |x| <= 0.995 (-0.043 dBFS),
  * smooth tanh saturation into +/-1.0 for genuine lossy/ISP overshoots. */
@@ -1007,8 +1074,7 @@ static inline double dsp_soft_clip(double x) {
 
 static void audio_cb(void *ud, Uint8 *stream, int len) {
     (void)ud;
-    static int rt_done;
-    static uint32_t dither_rng = 0x2468ACE1u;
+    static __thread int rt_done;
     static double g_smooth = 1.0;
     static uint8_t dop_phase = 0;
     if (!rt_done) {
@@ -1024,11 +1090,13 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
     const int cap = ring_cap_frames;
     const SDL_AudioFormat fmt = out_format;
     const int hw_bits = out_hw_bits;
-    int want = len / out_bpf;
+    const int cur_rate_cb = out_rate;
+    const unsigned int native_fmt = out_native_dsd_fmt;
+    int want = (out_bpf > 0) ? (len / out_bpf) : 0;
     int avail = (int)(wr_pos - rd_pos);
     int n = (paused || audio_reopening || !ring_buf) ? 0 : (avail < want ? avail : want);
 
-    /* Advance any marks at current rd_pos before reading so cur.is_dop is accurate */
+    /* Advance any marks at current rd_pos before reading so cur.is_dop/is_native_dsd is accurate */
     while (nmarks > 0 && marks[0].frame <= rd_pos) {
         cur = marks[0];
         cur_valid = 1;
@@ -1038,11 +1106,28 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
         nmarks--;
     }
 
-    int active_dop = (cur_valid && cur.is_dop && fmt == AUDIO_S32SYS && hw_bits >= 24 &&
-                      !paused && !audio_reopening);
+    int active_native_dsd = (native_fmt != 0u);
+    int active_dop = (!active_native_dsd && cur_valid && cur.is_dop &&
+                      fmt == AUDIO_S32SYS && hw_bits >= 24 && !paused && !audio_reopening);
 
     if (n > 0) {
-        if (active_dop) {
+        if (active_native_dsd) {
+            if (out_bpf == RING_BPF) {
+                int idx = (int)(rd_pos & (cap - 1));
+                int first = cap - idx;
+                if (first > n) first = n;
+                memcpy(stream, ring_buf + (size_t)idx * RING_BPF, (size_t)first * RING_BPF);
+                if (n > first) {
+                    memcpy(stream + (size_t)first * RING_BPF, ring_buf, (size_t)(n - first) * RING_BPF);
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    int idx = (int)((rd_pos + i) & (cap - 1));
+                    memcpy(stream + (size_t)i * (size_t)out_bpf, ring_buf + (size_t)idx * RING_BPF, (size_t)out_bpf);
+                }
+            }
+            rd_pos += n;
+        } else if (active_dop) {
             /* Bit-exact DoP S32 passthrough directly into SDL stream */
             int idx = (int)(rd_pos & (cap - 1));
             int first = cap - idx;
@@ -1065,7 +1150,9 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
         }
     }
     if (n < want) {
-        if (active_dop) {
+        if (active_native_dsd) {
+            os_fill_native_dsd_silence(stream + (size_t)n * (size_t)out_bpf, want - n, out_bpf);
+        } else if (active_dop) {
             os_fill_dop_silence((int32_t *)(stream + (size_t)n * (size_t)out_bpf), want - n, &dop_phase);
         } else {
             memset(stream + (size_t)n * (size_t)out_bpf, 0, (size_t)(want - n) * (size_t)out_bpf);
@@ -1098,8 +1185,8 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
     static float sm_l = 0.0f;
     static float sm_r = 0.0f;
 
-    if (active_dop) {
-        /* Never modify DoP 1-bit stream; gently decay VU meter */
+    if (active_native_dsd || active_dop) {
+        /* Never modify DSD 1-bit stream; gently decay VU meter */
         sm_l *= 0.72f;
         sm_r *= 0.72f;
         if (sm_l < 0.002f) sm_l = 0.0f;
@@ -1109,13 +1196,13 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
         return;
     }
 
-    /* Single-pass smooth master_gain + 0.995 soft-clip + symmetric quantize + TPDF dither + VU */
+    /* Single-pass smooth master_gain + 0.995 soft-clip + Lipshitz 5-tap Psychoacoustic Dither + VU */
     double g_target = (double)master_gain;
     double g_step = (n > 0) ? ((g_target - g_smooth) / (double)n) : 0.0;
     int gain_active = (fabs(g_target - 1.0) > 1e-4 || fabs(g_smooth - 1.0) > 1e-4);
+    int high_rate = (cur_rate_cb >= 88200) ? 1 : 0;
     int vu_on = vu_enabled;
     double sl = 0.0, sr = 0.0;
-    uint32_t rng = dither_rng ? dither_rng : 0x2468ACE1u;
 
     if (n > 0) {
         const float *in = cb_f32_buf;
@@ -1158,7 +1245,7 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
                 if (vu_on) { sl += dl * dl; sr += dr * dr; }
             }
         } else if (fmt == AUDIO_S32SYS) {
-            /* 24-bit hardware DAC packed in upper 24 bits of S32: 24-bit TPDF dither */
+            /* 24-bit hardware DAC packed in upper 24 bits of S32: Psychoacoustic Noise-Shaped Dither */
             int32_t *si = (int32_t *)stream;
             for (int i = 0; i < n; i++) {
                 double dl = (double)in[i * 2];
@@ -1170,18 +1257,14 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
                 }
                 dl = dsp_soft_clip(dl);
                 dr = dsp_soft_clip(dr);
-                long il = lrint(dl * 8388608.0 + dsp_tpdf_lsb(&rng));
-                long ir = lrint(dr * 8388608.0 + dsp_tpdf_lsb(&rng));
-                if (il >  8388607L) il =  8388607L;
-                if (il < -8388608L) il = -8388608L;
-                if (ir >  8388607L) ir =  8388607L;
-                if (ir < -8388608L) ir = -8388608L;
+                long il = os_dither_quantize_ns(&dither_st, 0, dl, 8388608.0, -8388608L, 8388607L, high_rate);
+                long ir = os_dither_quantize_ns(&dither_st, 1, dr, 8388608.0, -8388608L, 8388607L, high_rate);
                 si[i * 2]     = (int32_t)((uint32_t)(int32_t)il << 8);
                 si[i * 2 + 1] = (int32_t)((uint32_t)(int32_t)ir << 8);
                 if (vu_on) { sl += dl * dl; sr += dr * dr; }
             }
         } else {
-            /* S16SYS: 16-bit TPDF dither + symmetric 32768 scaling */
+            /* S16SYS: Lipshitz 5-tap ATH Noise-Shaped Dither (+16.7 dB drop in 1.5-5.5 kHz) */
             int16_t *ss = (int16_t *)stream;
             for (int i = 0; i < n; i++) {
                 double dl = (double)in[i * 2];
@@ -1193,19 +1276,14 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
                 }
                 dl = dsp_soft_clip(dl);
                 dr = dsp_soft_clip(dr);
-                long il = lrint(dl * 32768.0 + dsp_tpdf_lsb(&rng));
-                long ir = lrint(dr * 32768.0 + dsp_tpdf_lsb(&rng));
-                if (il >  32767L) il =  32767L;
-                if (il < -32768L) il = -32768L;
-                if (ir >  32767L) ir =  32767L;
-                if (ir < -32768L) ir = -32768L;
+                long il = os_dither_quantize_ns(&dither_st, 0, dl, 32768.0, -32768L, 32767L, high_rate);
+                long ir = os_dither_quantize_ns(&dither_st, 1, dr, 32768.0, -32768L, 32767L, high_rate);
                 ss[i * 2]     = (int16_t)il;
                 ss[i * 2 + 1] = (int16_t)ir;
                 if (vu_on) { sl += dl * dl; sr += dr * dr; }
             }
         }
         g_smooth = g_target;
-        dither_rng = rng;
     } else {
         g_smooth = g_target;
     }
@@ -1282,7 +1360,8 @@ static int ring_write(int gen, const uint8_t *s, int frames) {
 }
 
 static int push_mark(int gen, int track_idx, const EngineTrack *tr, double offset,
-                     int is_dop, OsAlgo os_algo, int os_factor) {
+                     int is_dop, int is_native_dsd, unsigned int native_dsd_fmt,
+                     OsAlgo os_algo, int os_factor) {
     pthread_mutex_lock(&mu);
     while (nmarks >= MAXMARK && gen == generation && !quit && !audio_reopening) {
         wait_space(200);
@@ -1298,6 +1377,8 @@ static int push_mark(int gen, int track_idx, const EngineTrack *tr, double offse
     marks[nmarks].dur = tr->duration;
     marks[nmarks].offset = offset;
     marks[nmarks].is_dop = is_dop;
+    marks[nmarks].is_native_dsd = is_native_dsd;
+    marks[nmarks].native_dsd_fmt = native_dsd_fmt;
     marks[nmarks].os_algo = os_algo;
     marks[nmarks].os_factor = os_factor;
     nmarks++;
@@ -1344,6 +1425,7 @@ static int decode_track(int gen, int idx, double seek) {
     int probed_sr = probed_meta.sample_rate;
     EngineAudioConfig local_cfg;
     int cur_rate, cur_hw_bits;
+    unsigned int cur_native_dsd_fmt;
     SDL_AudioFormat cur_fmt;
     pthread_mutex_lock(&mu);
     last_src_meta = probed_meta;
@@ -1351,13 +1433,15 @@ static int decode_track(int gen, int idx, double seek) {
     cur_rate = out_rate;
     cur_fmt = out_format;
     cur_hw_bits = out_hw_bits;
+    cur_native_dsd_fmt = out_native_dsd_fmt;
     pthread_mutex_unlock(&mu);
 
     OsPlan plan;
     plan_audio(probed_sr, &local_cfg, &plan);
-    if (local_cfg.use_usb && (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF) &&
-        plan.target_rate != cur_rate) {
-        /* Wait for any previous track's buffered PCM to finish draining before changing hardware rate */
+    if (local_cfg.use_usb &&
+        (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF || cur_native_dsd_fmt != 0u) &&
+        (plan.target_rate != cur_rate || plan.native_dsd_fmt != cur_native_dsd_fmt)) {
+        /* Wait for any previous track's buffered PCM to finish draining before changing hardware rate/mode */
         pthread_mutex_lock(&mu);
         while (gen == generation && !quit && !audio_reopening && (wr_pos - rd_pos) > 0) {
             wait_space(50);
@@ -1376,25 +1460,34 @@ static int decode_track(int gen, int idx, double seek) {
         wr_pos = 0;
         nmarks = 0;
         pthread_mutex_unlock(&mu);
-        open_sdl_audio_device_locked(&local_cfg, plan.target_rate, keep_paused);
+        open_audio_device_locked(&local_cfg, plan.target_rate, plan.native_dsd_fmt, keep_paused);
         pthread_mutex_unlock(&dev_mu);
 
         pthread_mutex_lock(&mu);
         cur_rate = out_rate;
         cur_fmt = out_format;
         cur_hw_bits = out_hw_bits;
+        cur_native_dsd_fmt = out_native_dsd_fmt;
         pthread_mutex_unlock(&mu);
     }
 
-    /* Hard DoP guard: refuse DoP unless verified kernel ALSA hw_params >= 24-bit S32 at exact DoP rate */
-    if (plan.is_dop && (cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
+    /* Validate Native DSD & DoP requirements against opened hardware */
+    if (plan.is_native_dsd && (cur_native_dsd_fmt != plan.native_dsd_fmt || cur_rate != plan.target_rate)) {
+        fprintf(stderr, "[ENGINE] Native DSD unavailable (got fmt=0x%x rate=%d); falling back to PCM\n",
+                cur_native_dsd_fmt, cur_rate);
+        plan.eff_algo = OS_ALGO_OFF;
+        plan.factor = 1;
+        plan.is_native_dsd = 0;
+        plan.native_dsd_fmt = 0u;
+        plan.swr_rate = cur_rate;
+    } else if (plan.is_dop && (cur_native_dsd_fmt != 0u || cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
         fprintf(stderr, "[ENGINE] DoP blocked (fmt=0x%x hw_bits=%d rate=%d want=%d); falling back to PCM\n",
                 (unsigned)cur_fmt, cur_hw_bits, cur_rate, plan.target_rate);
         plan.eff_algo = OS_ALGO_OFF;
         plan.factor = 1;
         plan.is_dop = 0;
         plan.swr_rate = cur_rate;
-    } else if (plan.eff_algo != OS_ALGO_OFF && !plan.is_dop && cur_rate != plan.target_rate) {
+    } else if (plan.eff_algo != OS_ALGO_OFF && !plan.is_dop && !plan.is_native_dsd && cur_rate != plan.target_rate) {
         /* If DAC opened at a different rate than planned, fall back cleanly to 1x at cur_rate */
         plan.eff_algo = OS_ALGO_OFF;
         plan.factor = 1;
@@ -1405,7 +1498,8 @@ static int decode_track(int gen, int idx, double seek) {
     float *os_out_buf = NULL;
     int os_out_cap = 0;
     if (plan.eff_algo != OS_ALGO_OFF) {
-        os = os_create(plan.eff_algo, plan.factor, local_cfg.oversample_headroom);
+        os = os_create_ex(plan.eff_algo, plan.swr_rate, plan.factor,
+                          local_cfg.oversample_headroom, plan.native_dsd_fmt);
         if (os) {
             os_out_cap = os_max_output_frames(os, READ_FRAMES);
             if (os_out_cap < READ_FRAMES * 2) os_out_cap = READ_FRAMES * 2;
@@ -1419,6 +1513,8 @@ static int decode_track(int gen, int idx, double seek) {
             plan.eff_algo = OS_ALGO_OFF;
             plan.factor = 1;
             plan.is_dop = 0;
+            plan.is_native_dsd = 0;
+            plan.native_dsd_fmt = 0u;
             plan.swr_rate = cur_rate;
         }
     }
@@ -1559,6 +1655,8 @@ static int decode_track(int gen, int idx, double seek) {
                 got_audio = 1;
                 if (!push_mark(gen, idx, &tr, seek,
                                os ? plan.is_dop : 0,
+                               os ? plan.is_native_dsd : 0,
+                               os ? plan.native_dsd_fmt : 0u,
                                os ? plan.eff_algo : OS_ALGO_OFF,
                                os ? plan.factor : 1)) {
                     aborted = 1;
@@ -1737,6 +1835,8 @@ static void play_locked(int idx, double seek, int keep_pause) { /* mu must be he
         cur.dur = queue_tracks[idx].duration;
         cur.offset = seek;
         cur.is_dop = 0;
+        cur.is_native_dsd = 0;
+        cur.native_dsd_fmt = 0u;
         cur.os_algo = OS_ALGO_OFF;
         cur.os_factor = 1;
         cur_valid = 1;
@@ -1773,7 +1873,7 @@ int engine_init(void) {
     cache_cleanup_all();
 
     pthread_mutex_lock(&dev_mu);
-    int rc = open_sdl_audio_device_locked(&audio_cfg, DEFAULT_OUT_RATE, 1);
+    int rc = open_audio_device_locked(&audio_cfg, DEFAULT_OUT_RATE, 0u, 1);
     pthread_mutex_unlock(&dev_mu);
     if (rc != 0) {
         return -1;
@@ -1781,6 +1881,7 @@ int engine_init(void) {
 
     if (pthread_create(&dec_thr, NULL, decoder_main, NULL) != 0) {
         pthread_mutex_lock(&dev_mu);
+        if (dsd_dev) { os_alsa_dsd_close(dsd_dev); dsd_dev = NULL; }
         if (dev) {
             SDL_CloseAudioDevice(dev);
             dev = 0;
@@ -1840,7 +1941,7 @@ int engine_reconfigure_audio(const EngineAudioConfig *cfg, int force_pause) {
     pthread_mutex_unlock(&mu);
 
     pthread_mutex_lock(&dev_mu);
-    int rc = open_sdl_audio_device_locked(&new_cfg, plan.target_rate, 1);
+    int rc = open_audio_device_locked(&new_cfg, plan.target_rate, plan.native_dsd_fmt, 1);
     pthread_mutex_unlock(&dev_mu);
 
     pthread_mutex_lock(&mu);
@@ -1862,7 +1963,7 @@ void engine_get_audio_info(EngineAudioInfo *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&mu);
-    out->using_usb = (audio_cfg.use_usb && audio_cfg.card_index >= 1) ? 1 : 0;
+    out->using_usb = (audio_cfg.use_usb && audio_cfg.card_index >= 0) ? 1 : 0;
     out->card_index = out->using_usb ? audio_cfg.card_index : 0;
     out->sample_rate = out_rate;
     out->bit_depth = (out_format == AUDIO_F32SYS || out_format == AUDIO_S32SYS) ? 32 : 16;
@@ -1872,6 +1973,7 @@ void engine_get_audio_info(EngineAudioInfo *out) {
     out->os_algo = cur_valid ? cur.os_algo : OS_ALGO_OFF;
     out->os_factor = cur_valid ? (cur.os_factor > 0 ? cur.os_factor : 1) : 1;
     out->os_is_dop = (cur_valid && cur.is_dop) ? 1 : 0;
+    out->os_is_native_dsd = (cur_valid && cur.is_native_dsd) ? 1 : 0;
     out->playing_valid = cur_valid ? 1 : 0;
     snprintf(out->src_codec, sizeof(out->src_codec), "%s", last_src_meta.codec);
     out->src_sample_rate = last_src_meta.sample_rate;
@@ -1897,6 +1999,11 @@ void engine_shutdown(void) {
         thr_started = 0;
     }
     pthread_mutex_lock(&dev_mu);
+    if (dsd_dev) {
+        os_alsa_dsd_close(dsd_dev);
+        dsd_dev = NULL;
+        dev_paused = 0;
+    }
     if (dev) {
         SDL_CloseAudioDevice(dev);
         dev = 0;
@@ -2167,7 +2274,7 @@ void engine_tick(unsigned int now_ms) {
     pthread_mutex_unlock(&mu);
 
     pthread_mutex_lock(&dev_mu);
-    if (!dev) {
+    if (!dev && !dsd_dev) {
         pthread_mutex_unlock(&dev_mu);
         return;
     }
@@ -2176,7 +2283,8 @@ void engine_tick(unsigned int now_ms) {
             if (pause_since_ms == 0) {
                 pause_since_ms = (Uint32)now_ms;
             } else if (((Uint32)now_ms - pause_since_ms) >= 1500u) {
-                SDL_PauseAudioDevice(dev, 1);
+                if (dsd_dev) os_alsa_dsd_pause(dsd_dev, 1);
+                if (dev) SDL_PauseAudioDevice(dev, 1);
                 dev_paused = 1;
                 vu_l = 0.0f;
                 vu_r = 0.0f;
@@ -2185,7 +2293,8 @@ void engine_tick(unsigned int now_ms) {
     } else {
         pause_since_ms = 0;
         if (dev_paused) {
-            SDL_PauseAudioDevice(dev, 0);
+            if (dsd_dev) os_alsa_dsd_pause(dsd_dev, 0);
+            if (dev) SDL_PauseAudioDevice(dev, 0);
             dev_paused = 0;
         }
     }

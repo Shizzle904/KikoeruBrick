@@ -25,6 +25,8 @@ typedef struct {
     void (*get_usb_cfg)(UsbLinkConfig *out);
     void (*get_os_cfg)(OsAlgo *algo, OsMult *mult, int *headroom);
     void (*set_os_cfg)(OsAlgo algo, OsMult mult, int headroom);
+    OsDsdMode (*get_os_dsd_mode)(void);
+    void (*set_os_dsd_mode)(OsDsdMode mode);
     void (*draw_status_right)(const PlatformStatus *st, const char *extra);
     void (*draw_footer)(const char *hint);
 } HwHostCallbacks;

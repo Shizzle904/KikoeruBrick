@@ -10,7 +10,7 @@ double os_bessel_i0(double x) {
     double sum = 1.0;
     double term = 1.0;
     double half_x = 0.5 * x;
-    for (int k = 1; k < 50; k++) {
+    for (int k = 1; k < 80; k++) {
         double r = half_x / (double)k;
         term *= r * r;
         sum += term;

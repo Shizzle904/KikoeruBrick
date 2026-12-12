@@ -1,8 +1,10 @@
 /*
- * Decoupled r8brain-free-src 64-bit Double-Precision oversampling backend:
- * - Aleksey Vaneev's CDSPResampler (64-bit IEEE-754 double throughout, 206.9 dB stopband)
+ * Direction A: Decoupled r8brain-free-src 64-bit Double-Precision Extreme backend:
+ * - Aleksey Vaneev's CDSPResampler pushed to maximum spec:
+ *     ReqTransBand = 0.5% (~110 Hz ultra-steep transition)
+ *     ReqAtten     = 218.0 dB (maximum supported stopband attenuation in 64-bit double)
  * - Supports Linear Phase (reference transparent) and Minimum Phase (zero pre-ringing)
- * - Pure extern "C" facade; compiled with -fno-exceptions -fno-rtti for minimal footprint.
+ * - Compiled with -fno-exceptions -fno-rtti -DR8B_PFFFT_DOUBLE=1 (ARM64 NEON).
  */
 #include "os_internal.h"
 #include "CDSPResampler.h"
@@ -37,12 +39,11 @@ OsR8b *os_r8b_create(int factor, int min_phase, double gain) {
     const r8b::EDSPFilterPhaseResponse phase =
         min_phase ? r8b::fprMinPhase : r8b::fprLinearPhase;
 
-    /* 44100 -> 44100*factor defines exact integer ratio 1:factor with 2.0% transition band
-     * and 206.91 dB stopband attenuation (full 24/32-bit mastering precision). */
+    /* Maximum r8brain precision: 0.5% ultra-steep transition band & 218.0 dB stopband attenuation */
     st->res_l = new r8b::CDSPResampler(44100.0, 44100.0 * (double)factor,
-                                       R8B_MAX_CHUNK, 2.0, 206.91, phase);
+                                       R8B_MAX_CHUNK, 0.5, 218.0, phase);
     st->res_r = new r8b::CDSPResampler(44100.0, 44100.0 * (double)factor,
-                                       R8B_MAX_CHUNK, 2.0, 206.91, phase);
+                                       R8B_MAX_CHUNK, 0.5, 218.0, phase);
     if (!st->res_l || !st->res_r) {
         os_r8b_destroy(st);
         return NULL;
@@ -116,7 +117,7 @@ int os_r8b_flush(OsR8b *st, float *out_stereo, int out_cap_frames) {
     int written = 0;
     int64_t target_out = st->total_in * (int64_t)st->factor;
     int fed_zeros = 0;
-    const int max_zero_in = 8192;
+    const int max_zero_in = 16384;
 
     while (st->total_out < target_out && fed_zeros < max_zero_in && written < out_cap_frames) {
         int chunk = 256;

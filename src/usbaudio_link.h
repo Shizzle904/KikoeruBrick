@@ -14,9 +14,16 @@ extern "C" {
 #define USBLINK_CUSTOM_N      4
 #define USBLINK_MAX_PRESETS   (USBLINK_BUILTIN_N + USBLINK_CUSTOM_N)
 
-#define USBLINK_FMT_S16       (1u << 0)
-#define USBLINK_FMT_S24       (1u << 1)
-#define USBLINK_FMT_S32       (1u << 2)
+#define USBLINK_FMT_S16        (1u << 0)
+#define USBLINK_FMT_S24        (1u << 1)
+#define USBLINK_FMT_S32        (1u << 2)
+#define USBLINK_FMT_DSD_U32_BE (1u << 3)
+#define USBLINK_FMT_DSD_U32_LE (1u << 4)
+#define USBLINK_FMT_DSD_U16_BE (1u << 5)
+#define USBLINK_FMT_DSD_U16_LE (1u << 6)
+#define USBLINK_FMT_DSD_USBRAW (1u << 8)
+#define USBLINK_FMT_NATIVE_DSD_MASK \
+    (USBLINK_FMT_DSD_U32_BE | USBLINK_FMT_DSD_U32_LE | USBLINK_FMT_DSD_U16_BE | USBLINK_FMT_DSD_U16_LE)
 
 typedef enum {
     USB_HOTPLUG_NONE = 0,
@@ -67,7 +74,8 @@ typedef struct {
     char   appdir[256];
     int    supported_rates[USBLINK_MAX_RATES];
     int    num_supported_rates;
-    unsigned int dac_fmt_mask; /* USBLINK_FMT_S16 | S24 | S32 */
+    unsigned int dac_fmt_mask;  /* USBLINK_FMT_* (PCM + Native DSD) */
+    int    max_native_dsd_osr;  /* 0 = none, 64 / 128 / 256 from stream0 DSD altsets */
 
     /* USB DAC HID button capture state */
     int    hid_connected;

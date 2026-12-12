@@ -1,8 +1,10 @@
 /*
  * Oversampling engine public facade:
- * - Static algorithm metadata catalog (tiers, precision specs, CPU/Eco requirements)
- * - Smart target rate & fallback planner (os_plan_target)
- * - Unified PCM (FIR / FFT / libsoxr 32-bit VHQ / r8brain 64-bit Double) & DoP DSD dispatcher
+ * - Curated high-precision algorithm catalog (pruned inferior low-tier filters;
+ *   final ordering & safe power tiers refined from real Trimui Brick A133P hardware benchmarks)
+ * - Smart target rate & dynamic Native DSD / DoP planner (os_plan_target)
+ * - Unified PCM (SoXR 33-bit / r8brain 64-bit 218 dB / 64-bit FDL 65K Gauss-XLA & 131K WTA)
+ *   + Dynamic Look-Ahead True-Peak ISP Limiter + Dual-Core CLANS-7 & Trellis-8 EC DSD dispatcher
  */
 #include "os_internal.h"
 #include <stdlib.h>
@@ -12,7 +14,7 @@
  * EcoMode mapping: 0=Off, 1=Light(816M·4C), 2=Balanced(600M·3C), 3=Extreme(408M·2C) */
 static const OsAlgoMeta ALGO_TABLE[OS_ALGO_COUNT] = {
     {
-        .id = OS_ALGO_OFF, .tier = OS_TIER_OFF, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
+        .id = OS_ALGO_OFF, .tier = OS_TIER_OFF, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
         .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
         .name_zh = "关闭 (原生直通)", .name_en = "Off (Bit-Exact)",
         .tier_zh = "原生直通", .tier_en = "Native",
@@ -22,129 +24,129 @@ static const OsAlgoMeta ALGO_TABLE[OS_ALGO_COUNT] = {
         .desc_zh = "保持原始采样率无损直通给 USB DAC（由 DAC 自身滤波处理），适合极致续航与纯原声参考对比。",
         .desc_en = "Native sample-rate bit-exact passthrough directly to the DAC with zero CPU overhead."
     },
-    /* ---- 轻量极速 FIR (全档位通用，无频率限制) ---- */
+    /* ---- 轻载高精 PCM (实测 408M·2C 极省全兼容, 8%~14% CPU @ 2.0G) ---- */
     {
-        .id = OS_ALGO_HB191, .tier = OS_TIER_MID, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
+        .id = OS_ALGO_SOXR_LIN, .tier = OS_TIER_PCM_FAST, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
         .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "191t 精锐半带 FIR", .name_en = "191t Sharp Half-Band FIR",
-        .tier_zh = "轻量极速 FIR", .tier_en = "Fast FIR",
-        .short_badge = "HB191",
-        .spec_zh = "20kHz 0.00dB · 阻带 -114dB · 线性相位 · 全档位通用",
-        .spec_en = "0.00dB @20k · -114dB SB · Linear Phase · All Tiers",
-        .desc_zh = "半数抽头天然为零、100% 驻留 L1 缓存的对称半带滤镜；声音中正清晰无音染，全性能/省电档位均可零压力运行。",
-        .desc_en = "L1-resident symmetric half-band FIR with crisp neutral balance; effortless across all CPU/Eco modes."
+        .name_zh = "SoXR 33-bit 线性超清", .name_en = "SoXR 33-bit Ultra Linear",
+        .tier_zh = "轻载高精 PCM", .tier_en = "Fast High-Prec PCM",
+        .short_badge = "SoXR33-L",
+        .spec_zh = "实测 8% CPU · 408M 极省全兼容 · 33-bit / 99% 通带 · -180dB",
+        .spec_en = "8% CPU · 408M Eco OK · 33-bit 99% BW · -180dB SB",
+        .desc_zh = "满血 33-bit 精度 + 99% 极宽通带线性相位引擎，在 21.8 kHz 仍维持平直，全频段定位精准且功耗最低。",
+        .desc_en = "Full 33-bit libsoxr with 99% steep passband; pinpoint imaging and lowest CPU load."
     },
     {
-        .id = OS_ALGO_MP128, .tier = OS_TIER_MID, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
+        .id = OS_ALGO_R8B_MIN, .tier = OS_TIER_PCM_FAST, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
         .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "128t 最小相位 FIR", .name_en = "128t Minimum Phase FIR",
-        .tier_zh = "轻量极速 FIR", .tier_en = "Fast FIR",
-        .short_badge = "MinPh",
-        .spec_zh = "零预振铃 · 阻带 -114.5dB · 瞬态紧实 · 全档位通用",
-        .spec_en = "0ms pre-ringing · -114.5dB SB · Crisp transients · All Tiers",
-        .desc_zh = "倒谱分解零预振铃最小相位滤镜，将所有振铃移至主脉冲之后；鼓点与拨弦起音干脆利落，风格接近 ESS/AKM 最小相位锐利档。",
-        .desc_en = "Cepstral zero-pre-ringing minimum-phase filter; punchy, natural attack ideal for drums and acoustic strings."
+        .name_zh = "r8brain 64-bit 218dB 最小相位", .name_en = "r8brain 64-bit 218dB MinPh",
+        .tier_zh = "轻载高精 PCM", .tier_en = "Fast High-Prec PCM",
+        .short_badge = "r8b218-M",
+        .spec_zh = "实测 9% CPU · 408M 极省全兼容 · 64-bit / 0.5% 极陡 · 零预振铃",
+        .spec_en = "9% CPU · 408M Eco OK · 64-bit 0.5% steep · 0 pre-ring",
+        .desc_zh = "Voxengo 64-bit 双精度极限配置（0.5% 过渡带 / -218dB 阻带）叠加零预振铃最小相位，鼓点紧实、人声活生感极佳。",
+        .desc_en = "64-bit double -218 dB stopband with zero pre-ringing for vivid dynamics and natural attack."
     },
     {
-        .id = OS_ALGO_APOD255, .tier = OS_TIER_MID, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
+        .id = OS_ALGO_R8B_LIN, .tier = OS_TIER_PCM_FAST, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
         .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "255t 消振砖墙 FIR", .name_en = "255t Apodizing Brickwall",
-        .tier_zh = "轻量极速 FIR", .tier_en = "Fast FIR",
-        .short_badge = "Apod",
-        .spec_zh = "22.05kHz 即达 -128dB · 消除旧录音预振铃 · 全档位通用",
-        .spec_en = "-128dB @22.05k Nyquist · Cleans ADC ringing · All Tiers",
-        .desc_zh = "在奈奎斯特边界前即彻底截断镜像并抑制陡峭振铃，专为消除早期 CD/流行录音 ADC 残留毛刺而设，人声柔和耐听不刺耳。",
-        .desc_en = "Full attenuation right at Nyquist to clear legacy CD ADC pre-ringing; smooth, fatigue-free vocals."
-    },
-    /* ---- 高精长抽头与 32-bit VHQ (全档位通用，无频率限制) ---- */
-    {
-        .id = OS_ALGO_GAUSS1023, .tier = OS_TIER_HIGH, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
-        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "1023t 高斯长窗 (FFT)", .name_en = "1023t Gaussian-Sinc (FFT)",
-        .tier_zh = "高精长抽头", .tier_en = "High Long-Tap",
-        .short_badge = "Gauss",
-        .spec_zh = "类 HQPlayer Gauss · 阻带 -140dB · 指数零拖尾 · 全档位通用",
-        .spec_en = "HQPlayer Gauss-class · -140dB SB · Exp decay · All Tiers",
-        .desc_zh = "海森堡时频局部化最优高斯窗 Sinc，立体声 L+jR 单次 FFT 卷积；旁瓣呈指数级迅速衰减，音色顺滑自然、久听不累。",
-        .desc_en = "Heisenberg-optimal Gaussian-windowed Sinc via stereo FFT; exponential decay yields liquid, natural timbre."
+        .name_zh = "r8brain 64-bit 218dB 线性", .name_en = "r8brain 64-bit 218dB Linear",
+        .tier_zh = "轻载高精 PCM", .tier_en = "Fast High-Prec PCM",
+        .short_badge = "r8b218-L",
+        .spec_zh = "实测 9% CPU · 408M 极省全兼容 · 64-bit / 0.5% 极陡 · 0dB 纹波",
+        .spec_en = "9% CPU · 408M Eco OK · 64-bit 0.5% steep · 0dB ripple",
+        .desc_zh = "64-bit 双精度线性相位极限配置（-218dB 理论阻带 + 零纹波），声底漆黑纯净，大编制层次与解析丝滑透明。",
+        .desc_en = "Maximum-spec Voxengo 64-bit double linear-phase resampler (0.5% transition, -218 dB SB)."
     },
     {
-        .id = OS_ALGO_SOXR_LIN, .tier = OS_TIER_HIGH, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
+        .id = OS_ALGO_SOXR_INT, .tier = OS_TIER_PCM_FAST, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
         .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "SoXR 32-bit 线性超清", .name_en = "SoXR 32-bit VHQ Linear",
-        .tier_zh = "高精长抽头", .tier_en = "High Long-Tap",
-        .short_badge = "SoXR-L",
-        .spec_zh = "libsoxr 32-bit VHQ · 阻带 -190dB · 95% 宽通带 · 全档位通用",
-        .spec_en = "libsoxr 32-bit VHQ · -190dB SB · 95% BW · All Tiers",
-        .desc_zh = "业界标杆 libsoxr 32-bit 极高精线性相位引擎，内部 64-bit 双精度运算；相位零偏移、高频空气感极佳，适合高解析器乐与大编制监听。",
-        .desc_en = "Reference libsoxr 32-bit VHQ linear-phase engine (64-bit internal); pinpoint imaging and airy highs."
+        .name_zh = "SoXR 33-bit 混合相位", .name_en = "SoXR 33-bit Interm Phase",
+        .tier_zh = "轻载高精 PCM", .tier_en = "Fast High-Prec PCM",
+        .short_badge = "SoXR33-I",
+        .spec_zh = "实测 14% CPU · 408M 极省全兼容 · 33-bit 中间相位(25%) · -182dB",
+        .spec_en = "14% CPU · 408M Eco OK · 33-bit Interm (25%) · -182dB SB",
+        .desc_zh = "33-bit 混合相位引擎，大幅缩短预振铃同时维持自然声场与瞬态爆发力，兼顾速度、精度与耐听度。",
+        .desc_en = "33-bit intermediate-phase mode balancing crisp transients with coherent soundstage."
+    },
+    /* ---- 母带 64-bit 超长抽头 FDL (65K~131K, ~17%~18% CPU @ 2.0G) ---- */
+    {
+        .id = OS_ALGO_SINC_131K, .tier = OS_TIER_PCM_ULTRA, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
+        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
+        .name_zh = "131K 64-bit 极长 Sinc (WTA 级)", .name_en = "131K 64-bit Sinc-L / WTA",
+        .tier_zh = "64-bit 超长抽头", .tier_en = "64-bit Ultra-Long FDL",
+        .short_badge = "Sinc131K",
+        .spec_zh = "实测 17% CPU · 408M 极省可用 · 131,073t FDL · 18Hz 刀切过渡",
+        .spec_en = "17% CPU · 408M Eco OK · 131,073t 64-bit FDL · 18Hz trans",
+        .desc_zh = "类 HQPlayer sinc-L / Chord WTA 64-bit 分区 FFT 超长 Sinc 重建，微秒级瞬态时间对齐，极致还原堂音残响与纵深。",
+        .desc_en = "HQPlayer sinc-L / Chord WTA class 131K-tap 64-bit FDL Sinc for microsecond transient alignment."
     },
     {
-        .id = OS_ALGO_SOXR_INT, .tier = OS_TIER_HIGH, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
-        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "SoXR 32-bit 混合相位", .name_en = "SoXR 32-bit VHQ Interm",
-        .tier_zh = "高精长抽头", .tier_en = "High Long-Tap",
-        .short_badge = "SoXR-I",
-        .spec_zh = "libsoxr 中间相位(25%) · 阻带 -190dB · 极短预振铃 · 全档位通用",
-        .spec_en = "libsoxr Intermediate (25%) · -190dB SB · Low pre-ring · All Tiers",
-        .desc_zh = "libsoxr 32-bit VHQ 中间相位模式，兼顾线性相位的声场规整与最小相位的瞬态爆发力，听感接近 HQPlayer 混合相位风格，杂食百搭。",
-        .desc_en = "libsoxr 32-bit VHQ intermediate-phase mode balancing crisp transients with coherent soundstage."
+        .id = OS_ALGO_GAUSS_XLA, .tier = OS_TIER_PCM_ULTRA, .is_dsd = 0, .dsd_osr = 0, .is_trellis = 0, .requires_native = 0, .dop_rate = 0,
+        .min_cpu_mhz = 600, .rec_cpu_mode = 1, .max_eco_mode = 2,
+        .name_zh = "65K 64-bit 高斯消振 (Gauss-XLA)", .name_en = "65K 64-bit Gauss-XLA (FDL)",
+        .tier_zh = "64-bit 超长抽头", .tier_en = "64-bit Ultra-Long FDL",
+        .short_badge = "Gauss65K",
+        .spec_zh = "实测 18% CPU · 建议 ≥600M(均衡息屏) · 65,533t FDL 指数消振",
+        .spec_en = "18% CPU · >=600M (Bal Eco) · 65,533t FDL Apodizing Gauss",
+        .desc_zh = "类 HQPlayer poly-sinc-gauss-xla / sinc-MGa：64-bit 分区卷积高斯消振，有效消除老录音 ADC 预振铃且毫无毛刺感。",
+        .desc_en = "HQPlayer poly-sinc-gauss-xla class 64-bit FDL Gaussian apodizing filter; cleans ADC ringing."
     },
+    /* ---- 1-bit DSD 与前瞻 Trellis-4 EC 调制 (按实测算力递增排列) ---- */
     {
-        .id = OS_ALGO_DPSS16K, .tier = OS_TIER_HIGH, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
-        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "16383t DPSS 极长 Sinc", .name_en = "16383t DPSS Sinc (FFT)",
-        .tier_zh = "高精长抽头", .tier_en = "High Long-Tap",
-        .short_badge = "Sinc16k",
-        .spec_zh = "类 PGGB/Sinc-M · 50Hz 极窄过渡带 · -190dB · 全档位通用",
-        .spec_en = "PGGB/Sinc-M class · 50Hz trans · -190dB SB · All Tiers",
-        .desc_zh = "65536 点重叠相加极长抽头 Sinc 重建，在 22.05kHz 前实现刀切般锐利截断；堂音残响、声场纵深与微动态密度达便携端理论极限。",
-        .desc_en = "65536-pt Overlap-Add ultra-long Sinc; reference spatial depth, hall ambience, and micro-detail."
-    },
-    /* ---- 64-bit 旗舰引擎与 DoP DSD (PCM 无频率限制，DSD 建议 816M 档) ---- */
-    {
-        .id = OS_ALGO_R8B_LIN, .tier = OS_TIER_FLAGSHIP, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
-        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "r8brain 64-bit 线性双精度", .name_en = "r8brain 64-bit Linear",
-        .tier_zh = "旗舰引擎与 DSD", .tier_en = "Flagship & DSD",
-        .short_badge = "r8b-L",
-        .spec_zh = "Voxengo 64-bit Double · 阻带 -206.9dB · 0.000dB 纹波 · 全档位通用",
-        .spec_en = "Voxengo 64-bit Double · -206.9dB SB · 0dB ripple · All Tiers",
-        .desc_zh = "全程 64-bit 双精度 FFT 分段卷积重采样（Infinite Wave 榜首级）；极低底噪与零通带纹波，提供极致纯净、丝滑透明的母带级 PCM 重建。",
-        .desc_en = "Full 64-bit double-precision FFT resampler (206.9 dB SB); mastering-grade transparency and purity."
-    },
-    {
-        .id = OS_ALGO_R8B_MIN, .tier = OS_TIER_FLAGSHIP, .is_dsd = 0, .dsd_osr = 0, .dop_rate = 0,
-        .min_cpu_mhz = 0, .rec_cpu_mode = 0, .max_eco_mode = 3,
-        .name_zh = "r8brain 64-bit 最小相位", .name_en = "r8brain 64-bit MinPhase",
-        .tier_zh = "旗舰引擎与 DSD", .tier_en = "Flagship & DSD",
-        .short_badge = "r8b-M",
-        .spec_zh = "Voxengo 64-bit 最小相位 · 阻带 -206.9dB · 零预振铃 · 全档位通用",
-        .spec_en = "Voxengo 64-bit MinPhase · -206.9dB SB · 0 pre-ring · All Tiers",
-        .desc_zh = "结合 64-bit 双精度 206 dB 指标与零预振铃最小相位响应，既保留母带级超黑背景，又带来极佳的活生感、瞬态力度与饱满中频。",
-        .desc_en = "64-bit double 206 dB stopband with zero pre-ringing; pitch-black background and vivid dynamics."
-    },
-    {
-        .id = OS_ALGO_DSD64, .tier = OS_TIER_FLAGSHIP, .is_dsd = 1, .dsd_osr = 64, .dop_rate = 176400,
+        .id = OS_ALGO_DSD64_CLANS, .tier = OS_TIER_DSD, .is_dsd = 1, .dsd_osr = 64, .is_trellis = 0, .requires_native = 0, .dop_rate = 176400,
         .min_cpu_mhz = 816, .rec_cpu_mode = 2, .max_eco_mode = 1,
-        .name_zh = "DoP DSD64 (CLANS-7)", .name_en = "DoP DSD64 (CLANS-7)",
-        .tier_zh = "旗舰引擎与 DSD", .tier_en = "Flagship & DSD",
+        .name_zh = "DSD64 (CLANS-7 经典)", .name_en = "DSD64 (CLANS-7)",
+        .tier_zh = "1-bit DSD", .tier_en = "1-bit DSD",
         .short_badge = "DSD64",
-        .spec_zh = "2.82MHz 1-bit · 130dB SNR · 176.4k S32 DoP 直驱 · 建议 >=816M",
-        .spec_en = "2.82MHz 1-bit · 130dB SNR · 176.4k S32 DoP · Rec >=816M",
-        .desc_zh = "双核并行 7 阶 CLANS 调制器输出 2.82MHz 1-bit DSD64，绕过 DAC 内部 PCM 滤镜直入 DSD 通道；需 DAC 支持 DoP 且自动旁路 EQ，建议 816M 档。",
-        .desc_en = "Dual-core 7th-order CLANS SDM to 2.82 MHz DoP DSD64; bypasses DAC PCM filter for analog warmth."
+        .spec_zh = "实测 28% CPU · 建议 ≥816M(轻度息屏) · 128dB SNR · 自动 Native/DoP",
+        .spec_en = "28% CPU · >=816M (Light Eco) · 128dB SNR · Auto Native/DoP",
+        .desc_zh = "双核并行 7 阶 CLANS 输出 2.82MHz DSD64，绕过 DAC 内部 PCM 滤镜；若小尾巴支持原生 DSD 则自动直驱，否则自动回退 DoP。",
+        .desc_en = "Dual-core 7th-order CLANS SDM to 2.82 MHz DSD64; auto-selects Native DSD or DoP."
     },
     {
-        .id = OS_ALGO_DSD128, .tier = OS_TIER_FLAGSHIP, .is_dsd = 1, .dsd_osr = 128, .dop_rate = 352800,
-        .min_cpu_mhz = 816, .rec_cpu_mode = 2, .max_eco_mode = 1,
-        .name_zh = "DoP DSD128 (CLANS-7)", .name_en = "DoP DSD128 (CLANS-7)",
-        .tier_zh = "旗舰引擎与 DSD", .tier_en = "Flagship & DSD",
+        .id = OS_ALGO_DSD64_TRELLIS, .tier = OS_TIER_DSD, .is_dsd = 1, .dsd_osr = 64, .is_trellis = 1, .requires_native = 0, .dop_rate = 176400,
+        .min_cpu_mhz = 1200, .rec_cpu_mode = 3, .max_eco_mode = 0,
+        .name_zh = "DSD64 (Trellis-4 前瞻 EC)", .name_en = "DSD64 (Trellis-4 EC)",
+        .tier_zh = "1-bit DSD", .tier_en = "1-bit DSD",
+        .short_badge = "DSD64-EC",
+        .spec_zh = "实测 34% CPU · 建议 ≥1.2G(关闭息屏降频) · 129dB SNR · 前瞻 EC",
+        .spec_en = "34% CPU · >=1.2G (Eco Off) · 129dB SNR · Trellis-4 EC",
+        .desc_zh = "类 ASDM7EC / Philips Trellis 2 步 4 路径前瞻误差最小化调制，显著压低 DSD 基底互调与空闲音，顺滑细腻。",
+        .desc_en = "Exact 2-step 4-path Trellis look-ahead SDM suppressing idle tones and modulation distortion."
+    },
+    {
+        .id = OS_ALGO_DSD128_CLANS, .tier = OS_TIER_DSD, .is_dsd = 1, .dsd_osr = 128, .is_trellis = 0, .requires_native = 0, .dop_rate = 352800,
+        .min_cpu_mhz = 1600, .rec_cpu_mode = 0, .max_eco_mode = 0,
+        .name_zh = "DSD128 (CLANS-7 经典)", .name_en = "DSD128 (CLANS-7)",
+        .tier_zh = "1-bit DSD", .tier_en = "1-bit DSD",
         .short_badge = "DSD128",
-        .spec_zh = "5.64MHz 1-bit · 162dB SNR · 352.8k S32 DoP · 建议 >=816M",
-        .spec_en = "5.64MHz 1-bit · 162dB SNR · 352.8k S32 DoP · Rec >=816M",
-        .desc_zh = "掌机端迷你 HQPlayer 终极档：双核 7 阶 CLANS 输出 5.64MHz DSD128，将量化噪声推至极高超声段；需支持 352.8k DoP，建议 816M 档。",
-        .desc_en = "Pocket HQPlayer extreme tier: dual-core CLANS-7 DSD128 (162 dB SNR) over 352.8k S32 DoP."
+        .spec_zh = "实测 46% CPU · 建议默认动态/≥1.6G · 149dB SNR · 自动 Native/DoP",
+        .spec_en = "46% CPU · Default/>=1.6G (Eco Off) · 149dB SNR · Auto Native/DoP",
+        .desc_zh = "双核 7 阶 CLANS 输出 5.64MHz DSD128，将量化噪声推至极高超声段；小尾巴支持 Native DSD 时以 176.4k 减半带宽直驱。",
+        .desc_en = "Dual-core CLANS-7 DSD128 (149 dB SNR); auto-selects Native DSD128 or 352.8k DoP."
+    },
+    {
+        .id = OS_ALGO_DSD128_TRELLIS, .tier = OS_TIER_DSD, .is_dsd = 1, .dsd_osr = 128, .is_trellis = 1, .requires_native = 0, .dop_rate = 352800,
+        .min_cpu_mhz = 1900, .rec_cpu_mode = 4, .max_eco_mode = 0,
+        .name_zh = "DSD128 (Trellis-4 前瞻 EC)", .name_en = "DSD128 (Trellis-4 EC)",
+        .tier_zh = "1-bit DSD", .tier_en = "1-bit DSD",
+        .short_badge = "DSD128-EC",
+        .spec_zh = "实测 58% CPU · 建议高性能 2.0G · 149dB SNR · 旗舰前瞻 EC",
+        .spec_en = "58% CPU · Perf 2.0G (Eco Off) · 149dB SNR · Flagship EC",
+        .desc_zh = "5.64MHz 双倍速率叠加 2 步 4 路径前瞻误差修正，便携端 DSD128 纯净度与微动态的天花板档位。",
+        .desc_en = "5.64 MHz DSD128 paired with exact 2-step 4-path Trellis look-ahead error correction."
+    },
+    {
+        .id = OS_ALGO_DSD256_CLANS, .tier = OS_TIER_DSD, .is_dsd = 1, .dsd_osr = 256, .is_trellis = 0, .requires_native = 1, .dop_rate = 0,
+        .min_cpu_mhz = 1900, .rec_cpu_mode = 4, .max_eco_mode = 0,
+        .name_zh = "Native DSD256 (CLANS-7)", .name_en = "Native DSD256 (CLANS-7)",
+        .tier_zh = "1-bit DSD", .tier_en = "1-bit DSD",
+        .short_badge = "DSD256",
+        .spec_zh = "实测 83% CPU · 需高性能 2.0G · 11.29MHz 原生直驱 (动态解锁)",
+        .spec_en = "83% CPU · Perf 2.0G · 11.29MHz Native DSD_U32 (Auto-Unlock)",
+        .desc_zh = "绕过 DoP 33% 封装开销，以原生 DSD_U32 (ALSA / USB 直通) @ 352.8kHz 直驱 11.29MHz DSD256（仅在检测到兼容小尾巴时解锁）。",
+        .desc_en = "Direct Native DSD_U32 (ALSA / USB Raw) @ 352.8 kHz for 11.29 MHz DSD256 (unlocked dynamically per DAC)."
     }
 };
 
@@ -155,11 +157,11 @@ const OsAlgoMeta *os_algo_meta(OsAlgo algo) {
 
 const char *os_tier_label(OsTier tier, int zh) {
     switch (tier) {
-    case OS_TIER_OFF:      return zh ? "原生直通 · 零额外算力" : "Native Bit-Exact · Zero CPU";
-    case OS_TIER_MID:      return zh ? "轻量极速 FIR · 全档位通用" : "Fast FIR · All Tiers";
-    case OS_TIER_HIGH:     return zh ? "高精长抽头与 32-bit VHQ · 全档位通用" : "High Long-Tap & 32-bit VHQ · All Tiers";
-    case OS_TIER_FLAGSHIP: return zh ? "64-bit 旗舰引擎与 DoP DSD (DSD 建议 816M)" : "64-bit Flagship & DoP DSD (DSD >=816M)";
-    default:               return zh ? "原生直通" : "Native";
+    case OS_TIER_OFF:       return zh ? "原生直通 · 零额外算力" : "Native Bit-Exact · Zero CPU";
+    case OS_TIER_PCM_FAST:  return zh ? "轻载高精 PCM · 408M 极省全兼容 (8%~14% CPU)" : "Fast High-Prec PCM · 408M Eco OK (8-14% CPU)";
+    case OS_TIER_PCM_ULTRA: return zh ? "64-bit 超长抽头 FDL · 65K~131K (17%~18% CPU)" : "64-bit Ultra-Long FDL · 65K-131K (17-18% CPU)";
+    case OS_TIER_DSD:       return zh ? "1-bit DSD 与前瞻 EC 调制 (Native/DoP · 按算力升序)" : "1-bit DSD & Trellis EC (Native/DoP · CPU Asc)";
+    default:                return zh ? "原生直通" : "Native";
     }
 }
 
@@ -169,6 +171,36 @@ const char *os_mult_label(OsMult mult, int zh) {
     case OS_MULT_4X:  return zh ? "4x (176.4 / 192 kHz)" : "4x (176.4 / 192 kHz)";
     default:          return zh ? "最高整数倍 (最高 8x / 384k)" : "Max Integer (up to 8x / 384k)";
     }
+}
+
+const char *os_headroom_label(OsHeadroomMode mode, int zh) {
+    switch (mode) {
+    case OS_HR_OFF:       return zh ? "关闭 (0 dB 原值)" : "Off (0 dB Raw)";
+    case OS_HR_STATIC:    return zh ? "静态安全裕量 (-1.5 dB)" : "Static Headroom (-1.5 dB)";
+    default:              return zh ? "动态真峰值限幅 (0 dB 无损)" : "Dynamic True-Peak (0 dB)";
+    }
+}
+
+const char *os_dsd_mode_label(OsDsdMode mode, int zh) {
+    switch (mode) {
+    case OS_DSD_MODE_DOP: return zh ? "DoP v1.1 (ALSA 封装 · 免解绑)" : "DoP v1.1 (ALSA Encap)";
+    default:              return zh ? "原生 Native DSD (默认 · 直通)" : "Native DSD (Default · Direct)";
+    }
+}
+
+int os_algo_available_for_dac(OsAlgo algo, unsigned int dac_fmt_mask, int max_native_dsd_osr) {
+    const OsAlgoMeta *m = os_algo_meta(algo);
+    if (!m->requires_native) return 1;
+    if ((dac_fmt_mask & OS_DAC_FMT_NATIVE_DSD_MASK) == 0u) return 0;
+    return (max_native_dsd_osr >= m->dsd_osr) ? 1 : 0;
+}
+
+static unsigned int pick_best_native_dsd_fmt(unsigned int mask) {
+    if (mask & OS_DAC_FMT_DSD_U32_BE) return OS_DAC_FMT_DSD_U32_BE;
+    if (mask & OS_DAC_FMT_DSD_U32_LE) return OS_DAC_FMT_DSD_U32_LE;
+    if (mask & OS_DAC_FMT_DSD_U16_BE) return OS_DAC_FMT_DSD_U16_BE;
+    if (mask & OS_DAC_FMT_DSD_U16_LE) return OS_DAC_FMT_DSD_U16_LE;
+    return 0u;
 }
 
 static int rate_supported(const int *rates, int n, int r) {
@@ -199,11 +231,12 @@ static int pick_native_fallback(int src_rate, const int *rates, int n, int nativ
     return best;
 }
 
-void os_plan_target(int src_rate, OsAlgo algo, OsMult mult,
-                    const int *dac_rates, int num_dac_rates,
-                    unsigned int dac_fmt_mask, int sw_vol_fallback,
-                    int native_rate, int default_rate,
-                    OsPlan *out_plan) {
+void os_plan_target_ex(int src_rate, OsAlgo algo, OsMult mult, OsDsdMode dsd_mode,
+                       const int *dac_rates, int num_dac_rates,
+                       unsigned int dac_fmt_mask, int max_native_dsd_osr,
+                       int sw_vol_fallback,
+                       int native_rate, int default_rate,
+                       OsPlan *out_plan) {
     if (!out_plan) return;
     memset(out_plan, 0, sizeof(*out_plan));
     if (default_rate < 8000) default_rate = 48000;
@@ -213,23 +246,42 @@ void os_plan_target(int src_rate, OsAlgo algo, OsMult mult,
         out_plan->target_rate = r;
         out_plan->swr_rate = r;
         out_plan->factor = 1;
-        out_plan->is_dop = 0;
         out_plan->eff_algo = OS_ALGO_OFF;
         return;
     }
 
     const OsAlgoMeta *m = os_algo_meta(algo);
 
-    /* DSD / DoP path requires >=24-bit integer path, no SW volume corruption, and 176.4k/352.8k */
+    /* DSD path:
+     * - Default (OS_DSD_MODE_NATIVE): use Native DSD (ALSA or usbdevfs Raw DSD) whenever
+     *   the connected DAC advertises a matching Native DSD altset & OSR.
+     * - OS_DSD_MODE_DOP: prefer DoP v1.1 for DSD64/128 (zero USB driver detach), falling
+     *   back to Native DSD if DoP is unavailable or if DSD256 (requires_native) is selected.
+     * - Final graceful fallback: SoXR 33-bit PCM oversampling. */
     if (m->is_dsd) {
+        unsigned int nfmt = pick_best_native_dsd_fmt(dac_fmt_mask);
+        int is_usbraw = ((dac_fmt_mask & OS_DAC_FMT_DSD_USBRAW) != 0u);
+        int nat_ok = (nfmt != 0u && max_native_dsd_osr >= m->dsd_osr);
         int can_24_32 = (dac_fmt_mask == 0u) || ((dac_fmt_mask & (OS_DAC_FMT_S32 | OS_DAC_FMT_S24)) != 0u);
-        if (!sw_vol_fallback && can_24_32) {
-            if (algo == OS_ALGO_DSD128 && rate_supported(dac_rates, num_dac_rates, 352800)) {
+        int prefer_native = (dsd_mode != OS_DSD_MODE_DOP) || m->requires_native;
+
+        if (prefer_native && nat_ok) {
+            int bpw = (nfmt == OS_DAC_FMT_DSD_U32_BE || nfmt == OS_DAC_FMT_DSD_U32_LE) ? 32 : 16;
+            out_plan->target_rate = (44100 * m->dsd_osr) / bpw;
+            out_plan->swr_rate = 44100;
+            out_plan->factor = m->dsd_osr;
+            out_plan->is_native_dsd = 1;
+            out_plan->native_dsd_fmt = nfmt | (is_usbraw ? OS_DAC_FMT_DSD_USBRAW : 0u);
+            out_plan->eff_algo = algo;
+            return;
+        }
+        if (!sw_vol_fallback && can_24_32 && !m->requires_native) {
+            if (m->dsd_osr == 128 && rate_supported(dac_rates, num_dac_rates, 352800)) {
                 out_plan->target_rate = 352800;
                 out_plan->swr_rate = 44100;
                 out_plan->factor = 128;
                 out_plan->is_dop = 1;
-                out_plan->eff_algo = OS_ALGO_DSD128;
+                out_plan->eff_algo = algo;
                 return;
             }
             if (rate_supported(dac_rates, num_dac_rates, 176400)) {
@@ -237,189 +289,190 @@ void os_plan_target(int src_rate, OsAlgo algo, OsMult mult,
                 out_plan->swr_rate = 44100;
                 out_plan->factor = 64;
                 out_plan->is_dop = 1;
-                out_plan->eff_algo = OS_ALGO_DSD64;
+                out_plan->eff_algo = m->is_trellis ? OS_ALGO_DSD64_TRELLIS : OS_ALGO_DSD64_CLANS;
                 return;
             }
         }
-        /* Graceful fallback to HB191 PCM oversampling if DAC cannot accept DoP */
-        algo = OS_ALGO_HB191;
+        /* Fallback to Native DSD if DoP was requested but unavailable on this DAC */
+        if (nat_ok) {
+            int bpw = (nfmt == OS_DAC_FMT_DSD_U32_BE || nfmt == OS_DAC_FMT_DSD_U32_LE) ? 32 : 16;
+            out_plan->target_rate = (44100 * m->dsd_osr) / bpw;
+            out_plan->swr_rate = 44100;
+            out_plan->factor = m->dsd_osr;
+            out_plan->is_native_dsd = 1;
+            out_plan->native_dsd_fmt = nfmt | (is_usbraw ? OS_DAC_FMT_DSD_USBRAW : 0u);
+            out_plan->eff_algo = algo;
+            return;
+        }
+        algo = OS_ALGO_SOXR_LIN;
     }
 
     int want_mult = (mult == OS_MULT_2X) ? 2 : (mult == OS_MULT_4X) ? 4 : 8;
     int base = (src_rate > 0) ? src_rate : 44100;
 
-    /* Try exact integer power-of-2 multiples of source rate (8 -> 4 -> 2) */
     for (int k = want_mult; k >= 2; k >>= 1) {
         int cand = base * k;
         if (cand <= 384000 && rate_supported(dac_rates, num_dac_rates, cand)) {
             out_plan->target_rate = cand;
             out_plan->swr_rate = base;
             out_plan->factor = k;
-            out_plan->is_dop = 0;
             out_plan->eff_algo = algo;
             return;
         }
     }
 
-    /* If source rate is unsupported (e.g. 44.1k on a 48k-only DAC), rebase to 48k then oversample */
-    if (!rate_supported(dac_rates, num_dac_rates, base) && rate_supported(dac_rates, num_dac_rates, 48000)) {
+    int alt_base = ((base % 44100) == 0) ? 44100 : 48000;
+    if (base <= 48000) {
+        int fallback_base = (alt_base == 44100) ? 48000 : 44100;
         for (int k = want_mult; k >= 2; k >>= 1) {
-            int cand = 48000 * k;
+            int cand = fallback_base * k;
             if (cand <= 384000 && rate_supported(dac_rates, num_dac_rates, cand)) {
                 out_plan->target_rate = cand;
-                out_plan->swr_rate = 48000;
+                out_plan->swr_rate = fallback_base;
                 out_plan->factor = k;
-                out_plan->is_dop = 0;
                 out_plan->eff_algo = algo;
                 return;
             }
         }
     }
 
-    /* Source already at or above DAC's highest matching rate -> clean 1x native */
     int r = pick_native_fallback(src_rate, dac_rates, num_dac_rates, native_rate, default_rate);
     out_plan->target_rate = r;
     out_plan->swr_rate = r;
     out_plan->factor = 1;
-    out_plan->is_dop = 0;
     out_plan->eff_algo = OS_ALGO_OFF;
 }
 
-typedef enum {
-    OS_BE_FIR   = 0,
-    OS_BE_FFT   = 1,
-    OS_BE_SOXR  = 2,
-    OS_BE_R8B   = 3,
-    OS_BE_DSD   = 4
-} OsBackendKind;
+void os_plan_target(int src_rate, OsAlgo algo, OsMult mult,
+                    const int *dac_rates, int num_dac_rates,
+                    unsigned int dac_fmt_mask, int max_native_dsd_osr,
+                    int sw_vol_fallback,
+                    int native_rate, int default_rate,
+                    OsPlan *out_plan) {
+    os_plan_target_ex(src_rate, algo, mult, OS_DSD_MODE_NATIVE,
+                      dac_rates, num_dac_rates, dac_fmt_mask, max_native_dsd_osr,
+                      sw_vol_fallback, native_rate, default_rate, out_plan);
+}
+
+/* ---- Oversampling Instance Lifecycle ---- */
 
 struct OsContext {
-    OsAlgo        algo;
-    OsBackendKind kind;
-    int           factor;
-
-    OsFirStage   *s1_fir;
-    OsFft2x      *s1_fft;
-    OsFirStage   *s2_hb;
-    OsFirStage   *s3_hb;
-    OsSoxr       *soxr;
-    OsR8b        *r8b;
-    OsDsdMod     *dsd;
-
-    float        *tmp1;
-    int           tmp1_cap;
-    float        *tmp2;
-    int           tmp2_cap;
+    OsAlgo       algo;
+    int          factor;
+    int          headroom_mode;
+    unsigned int native_dsd_fmt;
+    OsFdl2x     *fdl1;
+    OsSoxr      *soxr;
+    OsR8b       *r8b;
+    OsFirStage  *stage2;   /* 2x -> 4x 63-tap high-precision HB for FDL */
+    OsFirStage  *stage3;   /* 4x -> 8x 31-tap high-precision HB for FDL */
+    OsDsdMod    *dsd;
+    OsLimiter   *limiter;  /* Direction D #3: Dynamic Look-Ahead True-Peak ISP Limiter */
+    float       *tmp1;
+    int          tmp1_cap;
+    float       *tmp2;
+    int          tmp2_cap;
 };
 
 static int ensure_tmp1(OsContext *ctx, int frames) {
     if (frames <= ctx->tmp1_cap) return 1;
-    int ncap = ctx->tmp1_cap ? ctx->tmp1_cap : 4096;
+    int ncap = ctx->tmp1_cap ? ctx->tmp1_cap : 8192;
     while (ncap < frames) ncap *= 2;
-    float *t1 = realloc(ctx->tmp1, (size_t)ncap * 2u * sizeof(float));
-    if (!t1) return 0;
-    ctx->tmp1 = t1;
+    float *nb = realloc(ctx->tmp1, (size_t)ncap * 2u * sizeof(float));
+    if (!nb) return 0;
+    ctx->tmp1 = nb;
     ctx->tmp1_cap = ncap;
     return 1;
 }
 
 static int ensure_tmp2(OsContext *ctx, int frames) {
     if (frames <= ctx->tmp2_cap) return 1;
-    int ncap = ctx->tmp2_cap ? ctx->tmp2_cap : 4096;
+    int ncap = ctx->tmp2_cap ? ctx->tmp2_cap : 8192;
     while (ncap < frames) ncap *= 2;
-    float *t2 = realloc(ctx->tmp2, (size_t)ncap * 2u * sizeof(float));
-    if (!t2) return 0;
-    ctx->tmp2 = t2;
+    float *nb = realloc(ctx->tmp2, (size_t)ncap * 2u * sizeof(float));
+    if (!nb) return 0;
+    ctx->tmp2 = nb;
     ctx->tmp2_cap = ncap;
     return 1;
 }
 
-OsContext *os_create(OsAlgo algo, int factor, int isp_headroom) {
+OsContext *os_create_ex(OsAlgo algo, int base_rate, int factor,
+                        int headroom_mode, unsigned int native_dsd_fmt) {
     if (algo == OS_ALGO_OFF || factor <= 1) return NULL;
+    if (base_rate < 8000) base_rate = 44100;
+
     OsContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
-
     ctx->algo = algo;
     ctx->factor = factor;
-    const OsAlgoMeta *m = os_algo_meta(algo);
+    ctx->headroom_mode = headroom_mode;
+    ctx->native_dsd_fmt = native_dsd_fmt;
 
+    const OsAlgoMeta *m = os_algo_meta(algo);
     if (m->is_dsd) {
-        ctx->kind = OS_BE_DSD;
-        ctx->dsd = os_dsd_create(m->dsd_osr);
+        ctx->dsd = os_dsd_create_ex(m->dsd_osr, m->is_trellis,
+                                    native_dsd_fmt & OS_DAC_FMT_NATIVE_DSD_MASK);
         if (!ctx->dsd) { os_destroy(ctx); return NULL; }
         return ctx;
     }
 
-    /* Fold optional -1.5 dB ISP headroom directly into engine gain */
-    double s1_gain = isp_headroom ? 0.841395141645195 : 1.0;
+    if (factor != 2 && factor != 4 && factor != 8) {
+        free(ctx);
+        return NULL;
+    }
+
+    /* Headroom mode:
+     *   OS_HR_STATIC    -> static -1.5 dB gain (0.84139514)
+     *   OS_HR_TRUE_PEAK -> 0 dB unity gain + 1.5 ms look-ahead True-Peak ISP Limiter
+     *   OS_HR_OFF       -> 0 dB unity gain, no limiter */
+    double gain = (headroom_mode == OS_HR_STATIC) ? 0.84139514 : 1.0;
 
     if (algo == OS_ALGO_SOXR_LIN || algo == OS_ALGO_SOXR_INT) {
-        ctx->kind = OS_BE_SOXR;
-        ctx->soxr = os_soxr_create(factor, (algo == OS_ALGO_SOXR_INT) ? 1 : 0, s1_gain);
+        int pm = (algo == OS_ALGO_SOXR_INT) ? 1 : 0;
+        ctx->soxr = os_soxr_create(factor, pm, gain);
         if (!ctx->soxr) { os_destroy(ctx); return NULL; }
-        return ctx;
-    }
-
-    if (algo == OS_ALGO_R8B_LIN || algo == OS_ALGO_R8B_MIN) {
-        ctx->kind = OS_BE_R8B;
-        ctx->r8b = os_r8b_create(factor, (algo == OS_ALGO_R8B_MIN) ? 1 : 0, s1_gain);
+    } else if (algo == OS_ALGO_R8B_LIN || algo == OS_ALGO_R8B_MIN) {
+        int mp = (algo == OS_ALGO_R8B_MIN) ? 1 : 0;
+        ctx->r8b = os_r8b_create(factor, mp, gain);
         if (!ctx->r8b) { os_destroy(ctx); return NULL; }
-        return ctx;
-    }
-
-    if (algo == OS_ALGO_HB191) {
-        ctx->kind = OS_BE_FIR;
-        ctx->s1_fir = os_fir_create_hb(191, 11.5, s1_gain);
-    } else if (algo == OS_ALGO_MP128) {
-        ctx->kind = OS_BE_FIR;
-        ctx->s1_fir = os_fir_create_minphase2x(128, 0.242, 11.5, s1_gain);
-    } else if (algo == OS_ALGO_APOD255) {
-        ctx->kind = OS_BE_FIR;
-        ctx->s1_fir = os_fir_create_sym2x(255, 0.233, 12.5, s1_gain);
-    } else if (algo == OS_ALGO_GAUSS1023) {
-        ctx->kind = OS_BE_FFT;
-        double *h = calloc(1023, sizeof(double));
-        if (h) {
-            os_design_lp_gauss(h, 1023, 0.245, 0.24, 2.0 * s1_gain);
-            ctx->s1_fft = os_fft2x_create(h, 1023, 1024);
-            free(h);
+    } else if (algo == OS_ALGO_GAUSS_XLA || algo == OS_ALGO_SINC_131K) {
+        int fdl_mode = (algo == OS_ALGO_SINC_131K) ? 1 : 0;
+        ctx->fdl1 = os_fdl2x_create(fdl_mode, gain);
+        if (!ctx->fdl1) { os_destroy(ctx); return NULL; }
+        /* High-precision 63-tap & 39-tap 64-bit half-band post-stages for 4x/8x (-182 dB float32 floor) */
+        if (factor >= 4) {
+            ctx->stage2 = os_fir_create_hb(63, 17.5, 1.0);
+            if (!ctx->stage2) { os_destroy(ctx); return NULL; }
         }
-    } else if (algo == OS_ALGO_DPSS16K) {
-        ctx->kind = OS_BE_FFT;
-        double *h = calloc(16383, sizeof(double));
-        if (h) {
-            /* Kaiser beta=16.0 is the analytical DPSS/Slepian 0th-order approximation (-190 dB) */
-            os_design_lp_kaiser(h, 16383, 0.2495, 16.0, 2.0 * s1_gain);
-            ctx->s1_fft = os_fft2x_create(h, 16383, 16384);
-            free(h);
+        if (factor >= 8) {
+            ctx->stage3 = os_fir_create_hb(39, 15.5, 1.0);
+            if (!ctx->stage3) { os_destroy(ctx); return NULL; }
         }
-    }
-
-    if ((ctx->kind == OS_BE_FIR && !ctx->s1_fir) || (ctx->kind == OS_BE_FFT && !ctx->s1_fft)) {
+    } else {
         os_destroy(ctx);
         return NULL;
     }
 
-    if (factor >= 4) {
-        ctx->s2_hb = os_fir_create_hb(23, 12.0, 1.0);
-        if (!ctx->s2_hb) { os_destroy(ctx); return NULL; }
-    }
-    if (factor >= 8) {
-        ctx->s3_hb = os_fir_create_hb(15, 9.5, 1.0);
-        if (!ctx->s3_hb) { os_destroy(ctx); return NULL; }
+    if (headroom_mode == OS_HR_TRUE_PEAK) {
+        ctx->limiter = os_limiter_create(base_rate * factor);
+        if (!ctx->limiter) { os_destroy(ctx); return NULL; }
     }
     return ctx;
 }
 
+OsContext *os_create(OsAlgo algo, int factor, int headroom_mode) {
+    return os_create_ex(algo, 44100, factor, headroom_mode, 0u);
+}
+
 void os_destroy(OsContext *ctx) {
     if (!ctx) return;
-    os_fir_destroy(ctx->s1_fir);
-    os_fft2x_destroy(ctx->s1_fft);
-    os_fir_destroy(ctx->s2_hb);
-    os_fir_destroy(ctx->s3_hb);
+    os_fdl2x_destroy(ctx->fdl1);
     os_soxr_destroy(ctx->soxr);
     os_r8b_destroy(ctx->r8b);
+    os_fir_destroy(ctx->stage2);
+    os_fir_destroy(ctx->stage3);
     os_dsd_destroy(ctx->dsd);
+    os_limiter_destroy(ctx->limiter);
     free(ctx->tmp1);
     free(ctx->tmp2);
     free(ctx);
@@ -427,100 +480,101 @@ void os_destroy(OsContext *ctx) {
 
 void os_reset(OsContext *ctx) {
     if (!ctx) return;
-    os_fir_reset(ctx->s1_fir);
-    os_fft2x_reset(ctx->s1_fft);
-    os_fir_reset(ctx->s2_hb);
-    os_fir_reset(ctx->s3_hb);
-    os_soxr_reset(ctx->soxr);
-    os_r8b_reset(ctx->r8b);
-    os_dsd_reset(ctx->dsd);
+    if (ctx->fdl1) os_fdl2x_reset(ctx->fdl1);
+    if (ctx->soxr) os_soxr_reset(ctx->soxr);
+    if (ctx->r8b)  os_r8b_reset(ctx->r8b);
+    if (ctx->stage2) os_fir_reset(ctx->stage2);
+    if (ctx->stage3) os_fir_reset(ctx->stage3);
+    if (ctx->dsd) os_dsd_reset(ctx->dsd);
+    if (ctx->limiter) os_limiter_reset(ctx->limiter);
 }
 
 int os_max_output_frames(const OsContext *ctx, int in_frames) {
     if (!ctx) return in_frames;
-    if (ctx->kind == OS_BE_DSD)  return os_dsd_max_out(ctx->dsd, in_frames);
-    if (ctx->kind == OS_BE_SOXR) return os_soxr_max_out(ctx->soxr, in_frames);
-    if (ctx->kind == OS_BE_R8B)  return os_r8b_max_out(ctx->r8b, in_frames);
-    int n2 = (ctx->kind == OS_BE_FFT) ? os_fft2x_max_out(ctx->s1_fft, in_frames) : (in_frames * 2);
-    if (ctx->factor >= 8) return n2 * 4 + 64;
-    if (ctx->factor >= 4) return n2 * 2 + 64;
-    return n2 + 64;
+    if (ctx->dsd)  return os_dsd_max_out(ctx->dsd, in_frames);
+    int lim_pad = ctx->limiter ? (os_limiter_delay(ctx->limiter) + 64) : 0;
+    if (ctx->soxr) return os_soxr_max_out(ctx->soxr, in_frames) + lim_pad;
+    if (ctx->r8b)  return os_r8b_max_out(ctx->r8b, in_frames) + lim_pad;
+    int s1 = ctx->fdl1 ? os_fdl2x_max_out(ctx->fdl1, in_frames) : (in_frames * 2 + 128);
+    int mul = ctx->factor / 2;
+    if (mul < 1) mul = 1;
+    return s1 * mul + 256 + lim_pad;
 }
 
-static int run_post_stages(OsContext *ctx, const float *s1_out, int n2, float *out_buf, int out_cap) {
+static int run_post_stages(OsContext *ctx, const float *s1_out, int n2,
+                           float *out_buf, int out_cap_frames) {
     if (n2 <= 0) return 0;
-    if (ctx->factor <= 2) {
-        int cp = (n2 < out_cap) ? n2 : out_cap;
-        if (s1_out != out_buf) memcpy(out_buf, s1_out, (size_t)cp * 2u * sizeof(float));
-        return cp;
+    if (ctx->factor == 2) {
+        int n = (n2 > out_cap_frames) ? out_cap_frames : n2;
+        memcpy(out_buf, s1_out, (size_t)n * 2u * sizeof(float));
+        return n;
     }
     if (ctx->factor == 4) {
-        int want = n2 * 2;
-        if (want > out_cap) n2 = out_cap / 2;
-        return os_fir_process(ctx->s2_hb, s1_out, n2, out_buf);
+        if (n2 * 2 > out_cap_frames) n2 = out_cap_frames / 2;
+        if (n2 <= 0) return 0;
+        return os_fir_process(ctx->stage2, s1_out, n2, out_buf);
     }
-    /* factor == 8: ONLY resize tmp2 so s1_out (pointing into tmp1) is NEVER invalidated! */
+    /* factor == 8: s1_out lives in tmp1, stage2 writes to tmp2 (independent buffers!) */
     if (!ensure_tmp2(ctx, n2 * 2)) return 0;
-    int n4 = os_fir_process(ctx->s2_hb, s1_out, n2, ctx->tmp2);
-    if (n4 * 2 > out_cap) n4 = out_cap / 2;
-    return os_fir_process(ctx->s3_hb, ctx->tmp2, n4, out_buf);
+    int n4 = os_fir_process(ctx->stage2, s1_out, n2, ctx->tmp2);
+    if (n4 * 2 > out_cap_frames) n4 = out_cap_frames / 2;
+    if (n4 <= 0) return 0;
+    return os_fir_process(ctx->stage3, ctx->tmp2, n4, out_buf);
 }
 
 int os_process(OsContext *ctx, const float *in_stereo, int in_frames,
                float *out_buf, int out_cap_frames) {
     if (!ctx || !in_stereo || in_frames <= 0 || !out_buf || out_cap_frames <= 0) return 0;
-    if (ctx->kind == OS_BE_DSD) {
+
+    if (ctx->dsd) {
         return os_dsd_process(ctx->dsd, in_stereo, in_frames, (int32_t *)out_buf, out_cap_frames);
     }
-    if (ctx->kind == OS_BE_SOXR) {
-        return os_soxr_process(ctx->soxr, in_stereo, in_frames, out_buf, out_cap_frames);
-    }
-    if (ctx->kind == OS_BE_R8B) {
-        return os_r8b_process(ctx->r8b, in_stereo, in_frames, out_buf, out_cap_frames);
+
+    int out_n = 0;
+    if (ctx->soxr) {
+        out_n = os_soxr_process(ctx->soxr, in_stereo, in_frames, out_buf, out_cap_frames);
+    } else if (ctx->r8b) {
+        out_n = os_r8b_process(ctx->r8b, in_stereo, in_frames, out_buf, out_cap_frames);
+    } else if (ctx->fdl1) {
+        int s1_need = os_fdl2x_max_out(ctx->fdl1, in_frames);
+        if (!ensure_tmp1(ctx, s1_need)) return 0;
+        int n2 = os_fdl2x_process(ctx->fdl1, in_stereo, in_frames, ctx->tmp1, ctx->tmp1_cap);
+        out_n = run_post_stages(ctx, ctx->tmp1, n2, out_buf, out_cap_frames);
     }
 
-    int max_n2 = (ctx->kind == OS_BE_FFT) ? os_fft2x_max_out(ctx->s1_fft, in_frames) : (in_frames * 2);
-    float *s1_dst = (ctx->factor <= 2) ? out_buf : NULL;
-    int s1_cap = (ctx->factor <= 2) ? out_cap_frames : max_n2;
-    if (!s1_dst) {
-        if (!ensure_tmp1(ctx, max_n2)) return 0;
-        s1_dst = ctx->tmp1;
+    if (out_n > 0 && ctx->limiter) {
+        out_n = os_limiter_process(ctx->limiter, out_buf, out_n);
     }
-
-    int n2 = (ctx->kind == OS_BE_FFT)
-                 ? os_fft2x_process(ctx->s1_fft, in_stereo, in_frames, s1_dst, s1_cap)
-                 : os_fir_process(ctx->s1_fir, in_stereo, in_frames, s1_dst);
-    return run_post_stages(ctx, s1_dst, n2, out_buf, out_cap_frames);
+    return out_n;
 }
 
 int os_flush(OsContext *ctx, float *out_buf, int out_cap_frames) {
     if (!ctx || !out_buf || out_cap_frames <= 0) return 0;
-    if (ctx->kind == OS_BE_DSD) {
+
+    if (ctx->dsd) {
         return os_dsd_flush(ctx->dsd, (int32_t *)out_buf, out_cap_frames);
     }
-    if (ctx->kind == OS_BE_SOXR) {
-        return os_soxr_flush(ctx->soxr, out_buf, out_cap_frames);
+
+    int out_n = 0;
+    if (ctx->soxr) {
+        out_n = os_soxr_flush(ctx->soxr, out_buf, out_cap_frames);
+    } else if (ctx->r8b) {
+        out_n = os_r8b_flush(ctx->r8b, out_buf, out_cap_frames);
+    } else if (ctx->fdl1) {
+        if (!ensure_tmp1(ctx, 131072)) return 0;
+        int n2 = os_fdl2x_flush(ctx->fdl1, ctx->tmp1, ctx->tmp1_cap);
+        out_n = run_post_stages(ctx, ctx->tmp1, n2, out_buf, out_cap_frames);
     }
-    if (ctx->kind == OS_BE_R8B) {
-        return os_r8b_flush(ctx->r8b, out_buf, out_cap_frames);
-    }
-    if (ctx->kind == OS_BE_FFT) {
-        int max_n2 = os_fft2x_max_out(ctx->s1_fft, 0);
-        float *s1_dst = (ctx->factor <= 2) ? out_buf : NULL;
-        int s1_cap = (ctx->factor <= 2) ? out_cap_frames : max_n2;
-        if (!s1_dst) {
-            if (!ensure_tmp1(ctx, max_n2)) return 0;
-            s1_dst = ctx->tmp1;
+
+    if (ctx->limiter) {
+        if (out_n > 0) {
+            out_n = os_limiter_process(ctx->limiter, out_buf, out_n);
         }
-        int n2 = os_fft2x_flush(ctx->s1_fft, s1_dst, s1_cap);
-        return run_post_stages(ctx, s1_dst, n2, out_buf, out_cap_frames);
+        int rem_cap = out_cap_frames - out_n;
+        if (rem_cap > 0) {
+            int fl = os_limiter_flush(ctx->limiter, out_buf + (size_t)out_n * 2u, rem_cap);
+            out_n += fl;
+        }
     }
-    /* Time-domain FIR flush: feed group delay zeros */
-    int d = os_fir_delay_in(ctx->s1_fir) + 8;
-    if (d > 256) d = 256;
-    float zeros[256 * 2];
-    memset(zeros, 0, (size_t)d * 2u * sizeof(float));
-    int n = os_process(ctx, zeros, d, out_buf, out_cap_frames);
-    os_reset(ctx);
-    return n;
+    return out_n;
 }

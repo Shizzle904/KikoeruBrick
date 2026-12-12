@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "usbaudio_link.h"
+#include "oversample/os_usb_dsd.h"
 #include "cJSON.h"
 
 #include <errno.h>
@@ -300,11 +301,55 @@ static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
     if (*count < max_rates) rates[(*count)++] = r;
 }
 
+static void flush_dsd_altset_caps(unsigned int dsd_fmt, const int *alt_rates, int alt_n,
+                                  int *out_max_dsd_osr) {
+    if (!out_max_dsd_osr || dsd_fmt == 0u || alt_n <= 0) return;
+    int bpw = (dsd_fmt == USBLINK_FMT_DSD_U32_BE || dsd_fmt == USBLINK_FMT_DSD_U32_LE) ? 32 : 16;
+    for (int i = 0; i < alt_n; i++) {
+        int r = alt_rates[i];
+        int osr = 0;
+        if (bpw == 32) {
+            if (r >= 352800) osr = 256;
+            else if (r >= 176400) osr = 128;
+            else if (r >= 88200) osr = 64;
+        } else {
+            if (r >= 352800) osr = 128;
+            else if (r >= 176400) osr = 64;
+        }
+        if (osr > *out_max_dsd_osr) *out_max_dsd_osr = osr;
+    }
+}
+
+static void parse_rates_inline(const char *p, int *rates, int *out_count, int max_rates) {
+    if (strstr(p, "continuous")) {
+        long lo = 0, hi = 0;
+        if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
+            static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 };
+            for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
+                if (std_rates[i] >= lo && std_rates[i] <= hi) {
+                    add_unique_rate(rates, out_count, max_rates, std_rates[i]);
+                }
+            }
+        }
+    } else {
+        while (*p) {
+            while (*p && (*p < '0' || *p > '9')) p++;
+            if (!*p) break;
+            char *endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if (endp == p) break;
+            add_unique_rate(rates, out_count, max_rates, (int)v);
+            p = endp;
+        }
+    }
+}
+
 static void parse_stream0_caps(int card_idx, int *rates, int *out_count, int max_rates,
-                               unsigned int *out_fmt_mask, int parse_rates) {
+                               unsigned int *out_fmt_mask, int *out_max_dsd_osr, int parse_rates) {
     if (out_fmt_mask) *out_fmt_mask = 0u;
+    if (out_max_dsd_osr) *out_max_dsd_osr = 0;
     if (parse_rates && out_count) *out_count = 0;
-    if (card_idx < 1) return;
+    if (card_idx < 0) return;
     char path[64];
     snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card_idx);
     FILE *fp = fopen(path, "r");
@@ -312,51 +357,75 @@ static void parse_stream0_caps(int card_idx, int *rates, int *out_count, int max
 
     char line[256];
     int in_playback = 0;
+    unsigned int cur_dsd_fmt = 0u;
+    int cur_alt_rates[USBLINK_MAX_RATES];
+    int cur_alt_n = 0;
+
     while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "Playback:", 9) == 0) { in_playback = 1; continue; }
-        if (strncmp(line, "Capture:", 8) == 0)  { in_playback = 0; continue; }
+        if (strncmp(line, "Playback:", 9) == 0) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u; cur_alt_n = 0;
+            in_playback = 1;
+            continue;
+        }
+        if (strncmp(line, "Capture:", 8) == 0) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u; cur_alt_n = 0;
+            in_playback = 0;
+            continue;
+        }
         if (!in_playback) continue;
 
+        if (strstr(line, "Altset ") != NULL) {
+            flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
+            cur_dsd_fmt = 0u; cur_alt_n = 0;
+            continue;
+        }
+
         char *fp_fmt = strstr(line, "Format:");
-        if (fp_fmt && out_fmt_mask) {
-            if (strstr(fp_fmt, "S32") || strstr(fp_fmt, "FLOAT")) *out_fmt_mask |= USBLINK_FMT_S32;
-            if (strstr(fp_fmt, "S24")) *out_fmt_mask |= USBLINK_FMT_S24;
-            if (strstr(fp_fmt, "S16")) *out_fmt_mask |= USBLINK_FMT_S16;
+        if (fp_fmt) {
+            unsigned int dsd_bit = 0u;
+            int is_usbraw_alt = 0;
+            if (strstr(fp_fmt, "DSD_U32_BE"))      dsd_bit = USBLINK_FMT_DSD_U32_BE;
+            else if (strstr(fp_fmt, "DSD_U32_LE")) dsd_bit = USBLINK_FMT_DSD_U32_LE;
+            else if (strstr(fp_fmt, "DSD_U16_BE")) dsd_bit = USBLINK_FMT_DSD_U16_BE;
+            else if (strstr(fp_fmt, "DSD_U16_LE")) dsd_bit = USBLINK_FMT_DSD_U16_LE;
+            else if (strstr(fp_fmt, "SPECIAL")) {
+                OsUsbDsdDesc udesc;
+                if (os_usb_dsd_probe(card_idx, &udesc)) {
+                    dsd_bit = (udesc.subslot_size == 4) ? USBLINK_FMT_DSD_U32_BE : USBLINK_FMT_DSD_U16_BE;
+                    is_usbraw_alt = 1;
+                }
+            }
+            if (dsd_bit != 0u) {
+                cur_dsd_fmt = dsd_bit;
+                if (out_fmt_mask) {
+                    *out_fmt_mask |= dsd_bit;
+                    if (is_usbraw_alt) *out_fmt_mask |= USBLINK_FMT_DSD_USBRAW;
+                }
+            } else if (out_fmt_mask) {
+                if (strstr(fp_fmt, "S32") || strstr(fp_fmt, "FLOAT")) *out_fmt_mask |= USBLINK_FMT_S32;
+                if (strstr(fp_fmt, "S24")) *out_fmt_mask |= USBLINK_FMT_S24;
+                if (strstr(fp_fmt, "S16")) *out_fmt_mask |= USBLINK_FMT_S16;
+            }
         }
         char *fp_bits = strstr(line, "Bits:");
-        if (fp_bits && out_fmt_mask) {
+        if (fp_bits && out_fmt_mask && cur_dsd_fmt == 0u) {
             int b = atoi(fp_bits + 5);
             if (b >= 32) *out_fmt_mask |= USBLINK_FMT_S32;
             else if (b >= 24) *out_fmt_mask |= USBLINK_FMT_S24;
             else if (b >= 16) *out_fmt_mask |= USBLINK_FMT_S16;
         }
 
-        if (!parse_rates || !rates || !out_count) continue;
         char *p = strstr(line, "Rates:");
         if (!p) continue;
         p += 6;
-        if (strstr(p, "continuous")) {
-            long lo = 0, hi = 0;
-            if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
-                static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 };
-                for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
-                    if (std_rates[i] >= lo && std_rates[i] <= hi) {
-                        add_unique_rate(rates, out_count, max_rates, std_rates[i]);
-                    }
-                }
-            }
-        } else {
-            while (*p) {
-                while (*p && (*p < '0' || *p > '9')) p++;
-                if (!*p) break;
-                char *endp = NULL;
-                long v = strtol(p, &endp, 10);
-                if (endp == p) break;
-                add_unique_rate(rates, out_count, max_rates, (int)v);
-                p = endp;
-            }
+        parse_rates_inline(p, cur_alt_rates, &cur_alt_n, USBLINK_MAX_RATES);
+        if (parse_rates && rates && out_count && cur_dsd_fmt == 0u) {
+            parse_rates_inline(p, rates, out_count, max_rates);
         }
     }
+    flush_dsd_altset_caps(cur_dsd_fmt, cur_alt_rates, cur_alt_n, out_max_dsd_osr);
     fclose(fp);
     if (parse_rates && rates && out_count) {
         for (int i = 0; i < *out_count; i++) {
@@ -650,11 +719,20 @@ static void parse_state_json_if_changed(int force) {
     }
     cJSON_Delete(root);
 
-    g_state.dac_fmt_mask = 0u;
-    if (g_state.connected && g_state.card_index >= 1) {
+    if (g_state.connected && g_state.card_index >= 0) {
+        unsigned int proc_mask = 0u;
+        int proc_dsd = 0;
         parse_stream0_caps(g_state.card_index, g_state.supported_rates,
                            &g_state.num_supported_rates, USBLINK_MAX_RATES,
-                           &g_state.dac_fmt_mask, g_state.num_supported_rates == 0);
+                           &proc_mask, &proc_dsd,
+                           g_state.num_supported_rates == 0);
+        if (proc_mask != 0u) {
+            g_state.dac_fmt_mask = proc_mask;
+            g_state.max_native_dsd_osr = proc_dsd;
+        }
+    } else {
+        g_state.dac_fmt_mask = 0u;
+        g_state.max_native_dsd_osr = 0;
     }
 }
 
@@ -710,6 +788,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         g_state.card_name[0] = '\0';
         g_state.num_supported_rates = 0;
         g_state.dac_fmt_mask = 0u;
+        g_state.max_native_dsd_osr = 0;
         if (!g_state.app_installed) {
             if (detect_installed_appdir(g_state.appdir, sizeof(g_state.appdir))) {
                 g_state.app_installed = 1;
@@ -721,12 +800,12 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         if (g_prev_alive && !alive) {
             *out_event = USB_HOTPLUG_DAEMON_LOST;
         } else if (alive) {
-            if (!g_prev_connected && g_state.connected && g_state.card_index >= 1) {
+            if (!g_prev_connected && g_state.connected && g_state.card_index >= 0) {
                 *out_event = USB_HOTPLUG_CONNECTED;
             } else if (g_prev_connected && !g_state.connected) {
                 *out_event = USB_HOTPLUG_DISCONNECTED;
             } else if (g_prev_connected && g_state.connected &&
-                       g_state.card_index != g_prev_card && g_state.card_index >= 1) {
+                       g_state.card_index != g_prev_card && g_state.card_index >= 0) {
                 *out_event = USB_HOTPLUG_CONNECTED;
             }
         }
@@ -807,7 +886,7 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
     memset(out, 0, sizeof(*out));
     out->card_index = -1;
 
-    if (!g_state.daemon_alive || !g_state.connected || g_state.card_index < 1) {
+    if (!g_state.daemon_alive || !g_state.connected || g_state.card_index < 0) {
         return -1;
     }
 
@@ -871,6 +950,14 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
                 while (*p == ' ' || *p == '\t') p++;
                 snprintf(cur->format, sizeof(cur->format), "%s", p);
                 trim_line(cur->format);
+                if (strstr(cur->format, "SPECIAL") && !strstr(cur->format, "DSD")) {
+                    OsUsbDsdDesc udesc;
+                    if (os_usb_dsd_probe(card, &udesc)) {
+                        snprintf(cur->format, sizeof(cur->format),
+                                 (udesc.subslot_size == 4) ? "DSD_U32_BE (USB)" : "DSD_U16_BE (USB)");
+                        cur->bit_depth = 1;
+                    }
+                }
                 if (cur->bit_depth == 0) {
                     cur->bit_depth = infer_bit_depth_from_fmt(cur->format);
                 }
@@ -956,7 +1043,7 @@ void usbaudio_link_get_state(UsbLinkState *out) {
 int usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg) {
     if (!cfg || !cfg->enabled) return 0;
     return (g_state.daemon_alive && g_state.connected &&
-            g_state.card_index >= 1 &&
+            g_state.card_index >= 0 &&
             g_state.eq_plugin_installed && g_state.asound_hooked) ? 1 : 0;
 }
 

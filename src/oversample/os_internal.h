@@ -1,5 +1,5 @@
 /*
- * Internal definitions for the decoupled SonataBrick oversampling module.
+ * Internal definitions for the decoupled oversampling module.
  */
 #pragma once
 
@@ -15,11 +15,6 @@ extern "C" {
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-
-/* Bitmask bits mirroring ENGINE_DAC_FMT_* without coupling to engine.h */
-#define OS_DAC_FMT_S16 (1u << 0)
-#define OS_DAC_FMT_S24 (1u << 1)
-#define OS_DAC_FMT_S32 (1u << 2)
 
 /* ---- os_fft_core.c ---- */
 double os_bessel_i0(double x);
@@ -42,18 +37,19 @@ void        os_fir_reset(OsFirStage *st);
 int         os_fir_process(OsFirStage *st, const float *in_stereo, int in_frames, float *out_stereo);
 int         os_fir_delay_in(const OsFirStage *st);
 
-/* ---- os_fft.c ---- */
-typedef struct OsFft2x OsFft2x;
+/* ---- os_fdl.c (64-bit Double PFFFT Partitioned Uniform Overlap-Save FDL) ---- */
+typedef struct OsFdl2x OsFdl2x;
 
-OsFft2x *os_fft2x_create(const double *h_double, int taps, int block_in_frames);
-void     os_fft2x_destroy(OsFft2x *st);
-void     os_fft2x_reset(OsFft2x *st);
-int      os_fft2x_process(OsFft2x *st, const float *in_stereo, int in_frames,
+/* mode: 0 = 65K Apodizing Gaussian-Sinc (Gauss-XLA), 1 = 131K Half-Band Kaiser/WTA Sinc */
+OsFdl2x *os_fdl2x_create(int mode, double gain);
+void     os_fdl2x_destroy(OsFdl2x *st);
+void     os_fdl2x_reset(OsFdl2x *st);
+int      os_fdl2x_process(OsFdl2x *st, const float *in_stereo, int in_frames,
                           float *out_stereo, int out_cap_frames);
-int      os_fft2x_flush(OsFft2x *st, float *out_stereo, int out_cap_frames);
-int      os_fft2x_max_out(const OsFft2x *st, int in_frames);
+int      os_fdl2x_flush(OsFdl2x *st, float *out_stereo, int out_cap_frames);
+int      os_fdl2x_max_out(const OsFdl2x *st, int in_frames);
 
-/* ---- os_soxr.c (libsoxr 32-bit VHQ wrapper) ---- */
+/* ---- os_soxr.c (libsoxr 33-bit VHQ 99% BW wrapper) ---- */
 typedef struct OsSoxr OsSoxr;
 
 /* phase_mode: 0 = linear, 1 = intermediate, 2 = minimum */
@@ -65,7 +61,7 @@ int     os_soxr_process(OsSoxr *st, const float *in_stereo, int in_frames,
 int     os_soxr_flush(OsSoxr *st, float *out_stereo, int out_cap_frames);
 int     os_soxr_max_out(const OsSoxr *st, int in_frames);
 
-/* ---- os_r8brain.cpp (r8brain-free-src 64-bit Double wrapper) ---- */
+/* ---- os_r8brain.cpp (r8brain-free-src 64-bit Double 218 dB / 0.5% steep) ---- */
 typedef struct OsR8b OsR8b;
 
 /* min_phase: 0 = linear phase, 1 = minimum phase */
@@ -77,16 +73,27 @@ int    os_r8b_process(OsR8b *st, const float *in_stereo, int in_frames,
 int    os_r8b_flush(OsR8b *st, float *out_stereo, int out_cap_frames);
 int    os_r8b_max_out(const OsR8b *st, int in_frames);
 
-/* ---- os_dsd.c ---- */
+/* ---- os_dsd.c (CLANS-7 + 3-Step 8-Path Trellis EC SDM + DoP / Native DSD) ---- */
 typedef struct OsDsdMod OsDsdMod;
 
-OsDsdMod *os_dsd_create(int osr); /* osr = 64 or 128 */
+/* osr: 64, 128, or 256; trellis: 0=CLANS-7, 1=3-step Trellis EC; native_fmt: 0=DoP else OS_DAC_FMT_DSD_* */
+OsDsdMod *os_dsd_create_ex(int osr, int trellis, unsigned int native_fmt);
 void      os_dsd_destroy(OsDsdMod *st);
 void      os_dsd_reset(OsDsdMod *st);
 int       os_dsd_process(OsDsdMod *st, const float *in_stereo, int in_frames,
-                         int32_t *out_dop_stereo, int out_cap_frames);
-int       os_dsd_flush(OsDsdMod *st, int32_t *out_dop_stereo, int out_cap_frames);
+                         int32_t *out_stereo, int out_cap_frames);
+int       os_dsd_flush(OsDsdMod *st, int32_t *out_stereo, int out_cap_frames);
 int       os_dsd_max_out(const OsDsdMod *st, int in_frames);
+
+/* ---- os_limiter.c (Dynamic Look-Ahead True-Peak ISP Limiter, Direction D #3) ---- */
+typedef struct OsLimiter OsLimiter;
+
+OsLimiter *os_limiter_create(int out_rate_hz);
+void       os_limiter_destroy(OsLimiter *st);
+void       os_limiter_reset(OsLimiter *st);
+int        os_limiter_process(OsLimiter *st, float *in_out_stereo, int frames);
+int        os_limiter_flush(OsLimiter *st, float *out_stereo, int out_cap_frames);
+int        os_limiter_delay(const OsLimiter *st);
 
 #ifdef __cplusplus
 }
