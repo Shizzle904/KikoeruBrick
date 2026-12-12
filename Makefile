@@ -23,8 +23,8 @@ LIBS    = -lsoxr -lr8brain -lSDL2_ttf -lSDL2 -lm -lpthread -ldl -static-libstdc+
 C_SRCS = src/main.c src/platform.c src/ui_gfx.c src/ui_opt_popup.c src/scr_hw.c \
          src/http.c src/kikoeru.c src/engine.c src/download.c src/usbaudio_link.c src/cJSON.c \
          src/oversample/os_engine.c src/oversample/os_fft_core.c src/oversample/os_fir.c \
-         src/oversample/os_fdl.c src/oversample/os_soxr.c src/oversample/os_dsd.c \
-         src/oversample/os_limiter.c src/oversample/os_alsa_dsd.c src/oversample/os_usb_dsd.c
+         src/oversample/os_char_filters.c src/oversample/os_fdl.c src/oversample/os_soxr.c \
+         src/oversample/os_dsd.c src/oversample/os_limiter.c src/oversample/os_alsa_dsd.c src/oversample/os_usb_dsd.c
 
 CXX_SRCS = src/oversample/os_r8brain.cpp
 

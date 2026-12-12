@@ -23,11 +23,11 @@ struct OsFirStage {
     double  hb_center;
     double *hb_c;
 
-    /* General 2-phase polyphase (reversed for forward-dot cache locality) */
+    /* General 2-phase polyphase (64-bit double for -180 dB floor) */
     int     p0_len;
     int     p1_len;
-    float  *p0_rev;
-    float  *p1_rev;
+    double *p0_rev;
+    double *p1_rev;
 
     /* Per-channel sliding input history (length = hist_len) */
     int     hist_len;
@@ -101,17 +101,17 @@ static OsFirStage *create_poly2_from_kernel(const double *h, int taps, int delay
     st->hist_len = (p0_len > p1_len ? p0_len : p1_len) - 1;
     if (st->hist_len < 1) st->hist_len = 1;
 
-    st->p0_rev = calloc((size_t)p0_len, sizeof(float));
-    st->p1_rev = calloc((size_t)p1_len, sizeof(float));
+    st->p0_rev = calloc((size_t)p0_len, sizeof(double));
+    st->p1_rev = calloc((size_t)p1_len, sizeof(double));
     st->hist_l = calloc((size_t)st->hist_len, sizeof(float));
     st->hist_r = calloc((size_t)st->hist_len, sizeof(float));
     if (!st->p0_rev || !st->p1_rev || !st->hist_l || !st->hist_r) {
         os_fir_destroy(st);
         return NULL;
     }
-    /* Reverse polyphase taps so inner dot product strides forward linearly (NEON-friendly) */
-    for (int k = 0; k < p0_len; k++) st->p0_rev[p0_len - 1 - k] = (float)h[2 * k];
-    for (int k = 0; k < p1_len; k++) st->p1_rev[p1_len - 1 - k] = (float)h[2 * k + 1];
+    /* Reverse polyphase taps so inner dot product strides forward linearly */
+    for (int k = 0; k < p0_len; k++) st->p0_rev[p0_len - 1 - k] = h[2 * k];
+    for (int k = 0; k < p1_len; k++) st->p1_rev[p1_len - 1 - k] = h[2 * k + 1];
     return st;
 }
 
@@ -120,6 +120,16 @@ OsFirStage *os_fir_create_sym2x(int taps, double fc_norm, double beta, double ga
     double *h = calloc((size_t)taps, sizeof(double));
     if (!h) return NULL;
     os_design_lp_kaiser(h, taps, fc_norm, beta, 2.0 * gain);
+    OsFirStage *st = create_poly2_from_kernel(h, taps, taps / 4);
+    free(h);
+    return st;
+}
+
+OsFirStage *os_fir_create_gauss2x(int taps, double fc_norm, double sigma_ratio, double gain) {
+    if (taps < 8) return NULL;
+    double *h = calloc((size_t)taps, sizeof(double));
+    if (!h) return NULL;
+    os_design_lp_gauss(h, taps, fc_norm, sigma_ratio, 2.0 * gain);
     OsFirStage *st = create_poly2_from_kernel(h, taps, taps / 4);
     free(h);
     return st;
@@ -198,30 +208,30 @@ int os_fir_process(OsFirStage *st, const float *in_stereo, int in_frames, float 
     } else {
         const int p0_len = st->p0_len;
         const int p1_len = st->p1_len;
-        const float *p0 = st->p0_rev;
-        const float *p1 = st->p1_rev;
+        const double *p0 = st->p0_rev;
+        const double *p1 = st->p1_rev;
         for (int i = 0; i < in_frames; i++) {
             const float *xl0 = wl + hlen + i - (p0_len - 1);
             const float *xr0 = wr + hlen + i - (p0_len - 1);
-            float y0l = 0.0f, y0r = 0.0f;
+            double y0l = 0.0, y0r = 0.0;
             for (int k = 0; k < p0_len; k++) {
-                float ck = p0[k];
-                y0l += ck * xl0[k];
-                y0r += ck * xr0[k];
+                double ck = p0[k];
+                y0l += ck * (double)xl0[k];
+                y0r += ck * (double)xr0[k];
             }
             const float *xl1 = wl + hlen + i - (p1_len - 1);
             const float *xr1 = wr + hlen + i - (p1_len - 1);
-            float y1l = 0.0f, y1r = 0.0f;
+            double y1l = 0.0, y1r = 0.0;
             for (int k = 0; k < p1_len; k++) {
-                float ck = p1[k];
-                y1l += ck * xl1[k];
-                y1r += ck * xr1[k];
+                double ck = p1[k];
+                y1l += ck * (double)xl1[k];
+                y1r += ck * (double)xr1[k];
             }
             int oi = i * 4;
-            out_stereo[oi + 0] = y0l;
-            out_stereo[oi + 1] = y0r;
-            out_stereo[oi + 2] = y1l;
-            out_stereo[oi + 3] = y1r;
+            out_stereo[oi + 0] = (float)y0l;
+            out_stereo[oi + 1] = (float)y0r;
+            out_stereo[oi + 2] = (float)y1l;
+            out_stereo[oi + 3] = (float)y1r;
         }
     }
 

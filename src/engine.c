@@ -60,7 +60,8 @@ typedef struct {
     int          is_dop;
     int          is_native_dsd;
     unsigned int native_dsd_fmt;
-    OsAlgo       os_algo;
+    OsOutMode    os_out_mode;
+    OsFilter     os_filter;
     int          os_factor;
 } Mark;
 
@@ -403,12 +404,14 @@ static void plan_audio(int src_rate, const EngineAudioConfig *cfg, OsPlan *out_p
         out_plan->target_rate = DEFAULT_OUT_RATE;
         out_plan->swr_rate = DEFAULT_OUT_RATE;
         out_plan->factor = 1;
-        out_plan->eff_algo = OS_ALGO_OFF;
+        out_plan->eff_out = OS_OUT_OFF;
+        out_plan->eff_filter = OS_FLT_SOXR_LIN;
         return;
     }
     unsigned int eff_mask = cfg->hi_res_32bit ? cfg->dac_fmt_mask : ENGINE_DAC_FMT_S16;
     int eff_dsd_osr = cfg->hi_res_32bit ? cfg->max_native_dsd_osr : 0;
-    os_plan_target_ex(src_rate, cfg->oversample_algo, cfg->oversample_mult, cfg->oversample_dsd_mode,
+    os_plan_target_v2(src_rate, cfg->oversample_out_mode, cfg->oversample_filter,
+                      cfg->oversample_mult, cfg->oversample_dsd_mode,
                       cfg->supported_rates, cfg->num_supported_rates,
                       eff_mask, eff_dsd_osr, cfg->sw_vol_fallback,
                       cfg->native_rate, DEFAULT_OUT_RATE, out_plan);
@@ -500,7 +503,8 @@ static int open_audio_device_locked(const EngineAudioConfig *cfg, int target_rat
             cur.is_dop = 0;
             cur.is_native_dsd = 0;
             cur.native_dsd_fmt = 0u;
-            cur.os_algo = OS_ALGO_OFF;
+            cur.os_out_mode = OS_OUT_OFF;
+            cur.os_filter = OS_FLT_SOXR_LIN;
             cur.os_factor = 1;
             out_rate = new_rate;
             out_format = AUDIO_S32SYS;
@@ -651,7 +655,8 @@ static int open_audio_device_locked(const EngineAudioConfig *cfg, int target_rat
     cur.is_dop = 0;
     cur.is_native_dsd = 0;
     cur.native_dsd_fmt = 0u;
-    cur.os_algo = OS_ALGO_OFF;
+    cur.os_out_mode = OS_OUT_OFF;
+    cur.os_filter = OS_FLT_SOXR_LIN;
     cur.os_factor = 1;
     out_rate = new_rate;
     out_format = have.format;
@@ -1361,7 +1366,7 @@ static int ring_write(int gen, const uint8_t *s, int frames) {
 
 static int push_mark(int gen, int track_idx, const EngineTrack *tr, double offset,
                      int is_dop, int is_native_dsd, unsigned int native_dsd_fmt,
-                     OsAlgo os_algo, int os_factor) {
+                     OsOutMode os_out_mode, OsFilter os_filter, int os_factor) {
     pthread_mutex_lock(&mu);
     while (nmarks >= MAXMARK && gen == generation && !quit && !audio_reopening) {
         wait_space(200);
@@ -1379,7 +1384,8 @@ static int push_mark(int gen, int track_idx, const EngineTrack *tr, double offse
     marks[nmarks].is_dop = is_dop;
     marks[nmarks].is_native_dsd = is_native_dsd;
     marks[nmarks].native_dsd_fmt = native_dsd_fmt;
-    marks[nmarks].os_algo = os_algo;
+    marks[nmarks].os_out_mode = os_out_mode;
+    marks[nmarks].os_filter = os_filter;
     marks[nmarks].os_factor = os_factor;
     nmarks++;
     pthread_mutex_unlock(&mu);
@@ -1439,7 +1445,7 @@ static int decode_track(int gen, int idx, double seek) {
     OsPlan plan;
     plan_audio(probed_sr, &local_cfg, &plan);
     if (local_cfg.use_usb &&
-        (local_cfg.native_rate || local_cfg.oversample_algo != OS_ALGO_OFF || cur_native_dsd_fmt != 0u) &&
+        (local_cfg.native_rate || local_cfg.oversample_out_mode != OS_OUT_OFF || cur_native_dsd_fmt != 0u) &&
         (plan.target_rate != cur_rate || plan.native_dsd_fmt != cur_native_dsd_fmt)) {
         /* Wait for any previous track's buffered PCM to finish draining before changing hardware rate/mode */
         pthread_mutex_lock(&mu);
@@ -1475,7 +1481,7 @@ static int decode_track(int gen, int idx, double seek) {
     if (plan.is_native_dsd && (cur_native_dsd_fmt != plan.native_dsd_fmt || cur_rate != plan.target_rate)) {
         fprintf(stderr, "[ENGINE] Native DSD unavailable (got fmt=0x%x rate=%d); falling back to PCM\n",
                 cur_native_dsd_fmt, cur_rate);
-        plan.eff_algo = OS_ALGO_OFF;
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.is_native_dsd = 0;
         plan.native_dsd_fmt = 0u;
@@ -1483,13 +1489,13 @@ static int decode_track(int gen, int idx, double seek) {
     } else if (plan.is_dop && (cur_native_dsd_fmt != 0u || cur_fmt != AUDIO_S32SYS || cur_hw_bits < 24 || cur_rate != plan.target_rate)) {
         fprintf(stderr, "[ENGINE] DoP blocked (fmt=0x%x hw_bits=%d rate=%d want=%d); falling back to PCM\n",
                 (unsigned)cur_fmt, cur_hw_bits, cur_rate, plan.target_rate);
-        plan.eff_algo = OS_ALGO_OFF;
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.is_dop = 0;
         plan.swr_rate = cur_rate;
-    } else if (plan.eff_algo != OS_ALGO_OFF && !plan.is_dop && !plan.is_native_dsd && cur_rate != plan.target_rate) {
+    } else if (plan.eff_out != OS_OUT_OFF && !plan.is_dop && !plan.is_native_dsd && cur_rate != plan.target_rate) {
         /* If DAC opened at a different rate than planned, fall back cleanly to 1x at cur_rate */
-        plan.eff_algo = OS_ALGO_OFF;
+        plan.eff_out = OS_OUT_OFF;
         plan.factor = 1;
         plan.swr_rate = cur_rate;
     }
@@ -1497,8 +1503,8 @@ static int decode_track(int gen, int idx, double seek) {
     OsContext *os = NULL;
     float *os_out_buf = NULL;
     int os_out_cap = 0;
-    if (plan.eff_algo != OS_ALGO_OFF) {
-        os = os_create_ex(plan.eff_algo, plan.swr_rate, plan.factor,
+    if (plan.eff_out != OS_OUT_OFF) {
+        os = os_create_v2(plan.eff_out, plan.eff_filter, plan.swr_rate, plan.factor,
                           local_cfg.oversample_headroom, plan.native_dsd_fmt);
         if (os) {
             os_out_cap = os_max_output_frames(os, READ_FRAMES);
@@ -1510,7 +1516,7 @@ static int decode_track(int gen, int idx, double seek) {
             }
         }
         if (!os) {
-            plan.eff_algo = OS_ALGO_OFF;
+            plan.eff_out = OS_OUT_OFF;
             plan.factor = 1;
             plan.is_dop = 0;
             plan.is_native_dsd = 0;
@@ -1657,7 +1663,8 @@ static int decode_track(int gen, int idx, double seek) {
                                os ? plan.is_dop : 0,
                                os ? plan.is_native_dsd : 0,
                                os ? plan.native_dsd_fmt : 0u,
-                               os ? plan.eff_algo : OS_ALGO_OFF,
+                               os ? plan.eff_out : OS_OUT_OFF,
+                               os ? plan.eff_filter : OS_FLT_SOXR_LIN,
                                os ? plan.factor : 1)) {
                     aborted = 1;
                     break;
@@ -1837,7 +1844,8 @@ static void play_locked(int idx, double seek, int keep_pause) { /* mu must be he
         cur.is_dop = 0;
         cur.is_native_dsd = 0;
         cur.native_dsd_fmt = 0u;
-        cur.os_algo = OS_ALGO_OFF;
+        cur.os_out_mode = OS_OUT_OFF;
+        cur.os_filter = OS_FLT_SOXR_LIN;
         cur.os_factor = 1;
         cur_valid = 1;
     } else {
@@ -1970,7 +1978,8 @@ void engine_get_audio_info(EngineAudioInfo *out) {
     out->hw_bit_depth = out_hw_bits;
     out->direct_hw = out_direct_hw;
     out->is_float = (out_format == AUDIO_F32SYS) ? 1 : 0;
-    out->os_algo = cur_valid ? cur.os_algo : OS_ALGO_OFF;
+    out->os_out_mode = cur_valid ? cur.os_out_mode : OS_OUT_OFF;
+    out->os_filter = cur_valid ? cur.os_filter : OS_FLT_SOXR_LIN;
     out->os_factor = cur_valid ? (cur.os_factor > 0 ? cur.os_factor : 1) : 1;
     out->os_is_dop = (cur_valid && cur.is_dop) ? 1 : 0;
     out->os_is_native_dsd = (cur_valid && cur.is_native_dsd) ? 1 : 0;

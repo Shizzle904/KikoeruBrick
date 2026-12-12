@@ -44,7 +44,8 @@ typedef struct {
     unsigned int dac_fmt_mask;        /* ENGINE_DAC_FMT_* (PCM + Native DSD) */
     int          max_native_dsd_osr;  /* 0 = none, 64 / 128 / 256 */
     int          sw_vol_fallback;     /* 1 = DAC uses software volume (disables DoP) */
-    OsAlgo       oversample_algo;     /* Decoupled SoC oversampling algorithm */
+    OsOutMode    oversample_out_mode; /* Decoupled Stage-2 output engine */
+    OsFilter     oversample_filter;   /* Decoupled Stage-1 pre-filter */
     OsMult       oversample_mult;     /* Target PCM multiplier (2x / 4x / Max) */
     OsDsdMode    oversample_dsd_mode; /* OS_DSD_MODE_NATIVE (default) / OS_DSD_MODE_DOP */
     int          oversample_headroom; /* OsHeadroomMode: 0=off, 1=static -1.5dB, 2=dynamic True-Peak */
@@ -58,8 +59,9 @@ typedef struct {
     int    hw_bit_depth;        /* Verified kernel hw_params bit depth: 16, 24, or 32 */
     int    direct_hw;           /* 1 = direct hw:N,0, 0 = plughw/default */
     int    is_float;            /* 1 = 32-bit float, 0 = integer PCM */
-    OsAlgo os_algo;             /* Active oversampling algorithm on current track */
-    int    os_factor;           /* Active oversampling factor (1,2,4,8,64,128,256) */
+    OsOutMode os_out_mode;      /* Active output engine on current track */
+    OsFilter  os_filter;        /* Active pre-filter on current track */
+    int       os_factor;        /* Active oversampling factor (1,2,4,8,64,128,256) */
     int    os_is_dop;           /* 1 = active DoP DSD stream */
     int    os_is_native_dsd;    /* 1 = active ALSA direct Native DSD stream */
     int    playing_valid;       /* 1 if a track is currently loaded */

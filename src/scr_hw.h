@@ -23,8 +23,8 @@ typedef struct {
     int  (*get_keep_awake)(void);
     void (*set_dim_mode)(int on);
     void (*get_usb_cfg)(UsbLinkConfig *out);
-    void (*get_os_cfg)(OsAlgo *algo, OsMult *mult, int *headroom);
-    void (*set_os_cfg)(OsAlgo algo, OsMult mult, int headroom);
+    void (*get_os_cfg)(OsOutMode *out_mode, OsFilter *filter, OsMult *mult, int *headroom);
+    void (*set_os_cfg)(OsOutMode out_mode, OsFilter filter, OsMult mult, int headroom);
     OsDsdMode (*get_os_dsd_mode)(void);
     void (*set_os_dsd_mode)(OsDsdMode mode);
     void (*draw_status_right)(const PlatformStatus *st, const char *extra);

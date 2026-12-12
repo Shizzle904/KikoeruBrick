@@ -102,7 +102,8 @@ static UsbDacDetail  g_dac_detail;
 static int           g_dac_detail_scroll = 0;
 static int           g_dim_eq_applied = 0;
 static char          g_dim_eq_saved_id[32] = "";
-static OsAlgo        g_os_algo = OS_ALGO_OFF;
+static OsOutMode     g_os_out_mode = OS_OUT_OFF;
+static OsFilter      g_os_filter = OS_FLT_SOXR_LIN;
 static OsMult        g_os_mult = OS_MULT_MAX;
 static OsDsdMode     g_os_dsd_mode = OS_DSD_MODE_NATIVE;
 static int           g_os_headroom = OS_HR_TRUE_PEAK;
@@ -126,13 +127,14 @@ static void apply_usb_audio_route(int force_pause) {
         ecfg.dac_fmt_mask = ust.dac_fmt_mask;
         ecfg.max_native_dsd_osr = ust.max_native_dsd_osr;
         ecfg.sw_vol_fallback = ust.sw_vol_fallback ? 1 : 0;
-        ecfg.oversample_algo = g_os_algo;
+        ecfg.oversample_out_mode = g_os_out_mode;
+        ecfg.oversample_filter = g_os_filter;
         ecfg.oversample_mult = g_os_mult;
         ecfg.oversample_dsd_mode = g_os_dsd_mode;
         ecfg.oversample_headroom = g_os_headroom;
 
-        /* DoP DSD requires bit-exact passthrough: auto-bypass USB EQ while DoP is active */
-        int want_dop = (os_algo_meta(g_os_algo)->is_dsd && !ust.sw_vol_fallback && g_usb_cfg.hi_res_32bit);
+        /* DoP/Native DSD requires bit-exact passthrough: auto-bypass USB EQ while DSD is active */
+        int want_dop = (os_out_meta(g_os_out_mode)->is_dsd && !ust.sw_vol_fallback && g_usb_cfg.hi_res_32bit);
         if (want_dop) {
             if (g_dop_saved_eq < 0 && ust.eq_enabled) {
                 g_dop_saved_eq = 1;
@@ -182,6 +184,8 @@ static void settings_load(void) {
     if (!f) f = fopen("led.cfg", "r");
     if (!f) return;
     char line[64];
+    int has_os_v2 = 0;
+    int legacy_os_algo = -1;
     while (fgets(line, sizeof(line), f)) {
         int v = 0;
         if (sscanf(line, "led_override=%d", &v) == 1) {
@@ -214,8 +218,12 @@ static void settings_load(void) {
             if (v >= 0 && v < USB_DIM_EQ_COUNT) g_usb_cfg.dim_eq_preset = v;
         } else if (sscanf(line, "keep_awake=%d", &v) == 1) {
             g_keep_awake_cfg = (v != 0);
+        } else if (sscanf(line, "os_out_mode=%d", &v) == 1) {
+            if (v >= 0 && v < OS_OUT_COUNT) { g_os_out_mode = (OsOutMode)v; has_os_v2 = 1; }
+        } else if (sscanf(line, "os_filter=%d", &v) == 1) {
+            if (v >= 0 && v < OS_FLT_COUNT) { g_os_filter = (OsFilter)v; has_os_v2 = 1; }
         } else if (sscanf(line, "os_algo=%d", &v) == 1) {
-            if (v >= 0 && v < OS_ALGO_COUNT) g_os_algo = (OsAlgo)v;
+            legacy_os_algo = v;
         } else if (sscanf(line, "os_mult=%d", &v) == 1) {
             if (v >= 0 && v < OS_MULT_COUNT) g_os_mult = (OsMult)v;
         } else if (sscanf(line, "os_dsd_mode=%d", &v) == 1) {
@@ -225,6 +233,10 @@ static void settings_load(void) {
         }
     }
     fclose(f);
+    if (!has_os_v2 && legacy_os_algo >= 0) {
+        os_migrate_legacy_algo(legacy_os_algo, &g_os_out_mode, &g_os_filter);
+    }
+    g_os_filter = os_normalize_filter_for_out(g_os_filter, g_os_out_mode);
 }
 
 static void settings_save(void) {
@@ -234,7 +246,7 @@ static void settings_save(void) {
             "led_override=%d\ncpu_uv_mode=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n"
             "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\n"
             "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nkeep_awake=%d\n"
-            "os_algo=%d\nos_mult=%d\nos_dsd_mode=%d\nos_headroom=%d\n",
+            "os_out_mode=%d\nos_filter=%d\nos_mult=%d\nos_dsd_mode=%d\nos_headroom=%d\n",
             platform_led_get_override() ? 1 : 0,
             (int)platform_cpu_uv_get_mode(),
             (int)platform_cpu_get_mode(),
@@ -246,7 +258,8 @@ static void settings_save(void) {
             g_usb_cfg.hotplug_mode,
             g_usb_cfg.dim_eq_preset,
             g_keep_awake_cfg ? 1 : 0,
-            (int)g_os_algo,
+            (int)g_os_out_mode,
+            (int)g_os_filter,
             (int)g_os_mult,
             (int)g_os_dsd_mode,
             g_os_headroom);
@@ -1718,8 +1731,9 @@ static void open_now_quick_modal(int keep_sel) {
     }
 
     {
-        const OsAlgoMeta *om = os_algo_meta(g_os_algo);
-        snprintf(lbl, sizeof(lbl), "SoC 超采样: %s  ›", om->name_zh);
+        char cb[48];
+        os_combo_badge(g_os_out_mode, g_os_filter, cb, sizeof(cb));
+        snprintf(lbl, sizeof(lbl), "SoC 超采样: %s  ›", cb[0] ? cb : "关闭");
         modal_add(lbl, ACT_NOW_HW_OS, 0);
     }
 
@@ -3968,15 +3982,18 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
         EngineAudioInfo ainfo;
         engine_get_audio_info(&ainfo);
         if (ainfo.using_usb && ainfo.os_is_native_dsd) {
-            const char *dsd_lbl = (ainfo.os_factor >= 256) ? "Native DSD256"
-                                : (ainfo.os_factor >= 128) ? "Native DSD128" : "Native DSD64";
+            char cb[48], dsd_lbl[64];
+            os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+            snprintf(dsd_lbl, sizeof(dsd_lbl), "Native %s", cb);
             hx += draw_badge(hx, 19, dsd_lbl, COL_PURP_BG, COL_PURP) + 8;
         } else if (ainfo.using_usb && ainfo.os_is_dop) {
-            hx += draw_badge(hx, 19, ainfo.os_factor == 128 ? "DoP DSD128" : "DoP DSD64",
-                             COL_PURP_BG, COL_PURP) + 8;
-        } else if (ainfo.using_usb && ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
-            char os_b[32];
-            snprintf(os_b, sizeof(os_b), "%dx %s", ainfo.os_factor, os_algo_meta(ainfo.os_algo)->short_badge);
+            char cb[48], dop_lbl[64];
+            os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+            snprintf(dop_lbl, sizeof(dop_lbl), "DoP %s", cb);
+            hx += draw_badge(hx, 19, dop_lbl, COL_PURP_BG, COL_PURP) + 8;
+        } else if (ainfo.using_usb && ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+            char os_b[48];
+            snprintf(os_b, sizeof(os_b), "%dx %s", ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge);
             hx += draw_badge(hx, 19, os_b, COL_BADGE, COL_ACCENT) + 8;
         }
     }
@@ -4162,16 +4179,18 @@ static void draw_usb_audio(const PlatformStatus *st) {
     fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
     if (ainfo.using_usb) {
         if (ainfo.os_is_native_dsd) {
-            const char *dsd_tag = (ainfo.os_factor >= 256) ? "DSD256"
-                                : (ainfo.os_factor >= 128) ? "DSD128" : "DSD64";
+            char cb[48];
+            os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
             snprintf(line2, sizeof(line2), "输出链路: Native %s · %s (hw 直驱) · EQ: %s",
-                     dsd_tag, out_sr_s, eq_s);
+                     cb, out_sr_s, eq_s);
         } else if (ainfo.os_is_dop) {
+            char cb[48];
+            os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
             snprintf(line2, sizeof(line2), "输出链路: %s · %s DoP %s · EQ: %s",
-                     fmt_s, out_sr_s, ainfo.os_factor == 128 ? "DSD128" : "DSD64", eq_s);
-        } else if (ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
+                     fmt_s, out_sr_s, cb, eq_s);
+        } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
             snprintf(line2, sizeof(line2), "输出链路: %s · %s (%dx %s) · EQ: %s",
-                     fmt_s, out_sr_s, ainfo.os_factor, os_algo_meta(ainfo.os_algo)->short_badge, eq_s);
+                     fmt_s, out_sr_s, ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge, eq_s);
         } else {
             snprintf(line2, sizeof(line2), "输出链路: %s · %s %s · EQ: %s",
                      fmt_s, out_sr_s, g_usb_cfg.native_rate ? "原生直通" : "固定", eq_s);
@@ -4605,8 +4624,10 @@ static void draw_menu_overlay(void) {
 
     /* Right column items (System & Hardware — unified HW/Oversampling + USB quick entry) */
     char hw_item[96], usb_item[96] = "";
-    if (g_os_algo != OS_ALGO_OFF) {
-        snprintf(hw_item, sizeof(hw_item), "硬件与超采样: %s  ›", os_algo_meta(g_os_algo)->short_badge);
+    if (g_os_out_mode != OS_OUT_OFF) {
+        char cb[48];
+        os_combo_badge(g_os_out_mode, g_os_filter, cb, sizeof(cb));
+        snprintf(hw_item, sizeof(hw_item), "硬件与超采样: %s  ›", cb);
     } else {
         snprintf(hw_item, sizeof(hw_item), "硬件与超采样  ›");
     }
@@ -4629,7 +4650,7 @@ static void draw_menu_overlay(void) {
     int r_danger[4] = { 0 };
     int ri = 0;
     r_items[ri] = hw_item;
-    r_accent[ri++] = (g_os_algo != OS_ALGO_OFF);
+    r_accent[ri++] = (g_os_out_mode != OS_OUT_OFF);
     if (show_usb) {
         r_items[ri] = usb_item;
         r_accent[ri++] = (ust.daemon_alive && ust.connected && g_usb_cfg.enabled);
@@ -4849,13 +4870,15 @@ static void hw_cb_exit_hw(void) {
 
 static int hw_cb_get_keep_awake(void) { return g_keep_awake_cfg; }
 static void hw_cb_get_usb_cfg(UsbLinkConfig *out) { if (out) *out = g_usb_cfg; }
-static void hw_cb_get_os_cfg(OsAlgo *a, OsMult *m, int *hr) {
-    if (a) *a = g_os_algo;
-    if (m) *m = g_os_mult;
+static void hw_cb_get_os_cfg(OsOutMode *om, OsFilter *fl, OsMult *m, int *hr) {
+    if (om) *om = g_os_out_mode;
+    if (fl) *fl = g_os_filter;
+    if (m)  *m  = g_os_mult;
     if (hr) *hr = g_os_headroom;
 }
-static void hw_cb_set_os_cfg(OsAlgo a, OsMult m, int hr) {
-    g_os_algo = a;
+static void hw_cb_set_os_cfg(OsOutMode om, OsFilter fl, OsMult m, int hr) {
+    g_os_out_mode = om;
+    g_os_filter = os_normalize_filter_for_out(fl, om);
     g_os_mult = m;
     g_os_headroom = (hr >= 0 && hr < OS_HR_COUNT) ? hr : OS_HR_TRUE_PEAK;
 }

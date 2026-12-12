@@ -31,11 +31,31 @@ typedef struct OsFirStage OsFirStage;
 
 OsFirStage *os_fir_create_hb(int taps, double beta, double gain);
 OsFirStage *os_fir_create_sym2x(int taps, double fc_norm, double beta, double gain);
+OsFirStage *os_fir_create_gauss2x(int taps, double fc_norm, double sigma_ratio, double gain);
 OsFirStage *os_fir_create_minphase2x(int taps, double fc_norm, double beta, double gain);
 void        os_fir_destroy(OsFirStage *st);
 void        os_fir_reset(OsFirStage *st);
 int         os_fir_process(OsFirStage *st, const float *in_stereo, int in_frames, float *out_stereo);
 int         os_fir_delay_in(const OsFirStage *st);
+
+/* ---- os_char_filters.c (5 distinct character / analog-style filters) ---- */
+typedef struct OsCharFilter OsCharFilter;
+
+enum {
+    OS_CHAR_NOS = 0,
+    OS_CHAR_WADIA = 1,
+    OS_CHAR_BESSEL = 2,
+    OS_CHAR_SHORT_MP = 3,
+    OS_CHAR_SOFT_HF = 4
+};
+
+OsCharFilter *os_char_create(int kind, int factor, double gain);
+void          os_char_destroy(OsCharFilter *st);
+void          os_char_reset(OsCharFilter *st);
+int           os_char_factor(const OsCharFilter *st);
+int           os_char_process(OsCharFilter *st, const float *in_stereo, int in_frames,
+                              float *out_stereo, int out_cap_frames);
+int           os_char_flush(OsCharFilter *st, float *out_stereo, int out_cap_frames);
 
 /* ---- os_fdl.c (64-bit Double PFFFT Partitioned Uniform Overlap-Save FDL) ---- */
 typedef struct OsFdl2x OsFdl2x;
@@ -73,17 +93,22 @@ int    os_r8b_process(OsR8b *st, const float *in_stereo, int in_frames,
 int    os_r8b_flush(OsR8b *st, float *out_stereo, int out_cap_frames);
 int    os_r8b_max_out(const OsR8b *st, int in_frames);
 
-/* ---- os_dsd.c (CLANS-7 + 3-Step 8-Path Trellis EC SDM + DoP / Native DSD) ---- */
+/* ---- os_dsd.c (CLANS-7 + 2-Step 4-Path Trellis EC SDM + DoP / Native DSD) ---- */
 typedef struct OsDsdMod OsDsdMod;
 
-/* osr: 64, 128, or 256; trellis: 0=CLANS-7, 1=3-step Trellis EC; native_fmt: 0=DoP else OS_DAC_FMT_DSD_* */
+/* osr: 64, 128, or 256; trellis: 0=CLANS-7, 1=Trellis EC;
+ * native_fmt: 0=DoP else OS_DAC_FMT_DSD_*;
+ * in_mult: 1 (built-in 191t HB), 2 (Stage-1 2x), or 4 (Stage-1 4x);
+ * extra_gain: linear gain multiplier before SDM (1.0 = standard SACD -6dBFS, <1.0 = anti-overload) */
+OsDsdMod *os_dsd_create_v2(int osr, int trellis, unsigned int native_fmt,
+                           int in_mult, double extra_gain);
 OsDsdMod *os_dsd_create_ex(int osr, int trellis, unsigned int native_fmt);
 void      os_dsd_destroy(OsDsdMod *st);
 void      os_dsd_reset(OsDsdMod *st);
 int       os_dsd_process(OsDsdMod *st, const float *in_stereo, int in_frames,
                          int32_t *out_stereo, int out_cap_frames);
 int       os_dsd_flush(OsDsdMod *st, int32_t *out_stereo, int out_cap_frames);
-int       os_dsd_max_out(const OsDsdMod *st, int in_frames);
+int       os_dsd_max_out(const OsDsdMod *st, int in_frames_1x);
 
 /* ---- os_limiter.c (Dynamic Look-Ahead True-Peak ISP Limiter, Direction D #3) ---- */
 typedef struct OsLimiter OsLimiter;
