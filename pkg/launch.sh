@@ -41,6 +41,7 @@ echo "=== launch $(date) ===" >> app.log
 ./kikoeru >> app.log 2>&1
 RC=$?
 echo "=== exit rc=$RC ===" >> app.log
+rm -f /tmp/kikoeru.ctl /tmp/kikoeru.pid
 
 if [ -f "$STOPPED_FILE" ]; then
     while read -r pid; do

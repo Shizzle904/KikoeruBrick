@@ -64,6 +64,12 @@ typedef struct {
     int    supported_rates[USBLINK_MAX_RATES];
     int    num_supported_rates;
 
+    /* USB DAC HID button capture state */
+    int    hid_connected;
+    char   hid_dev[32];
+    char   hid_name[128];
+    char   hid_last_key[48];
+
     /* Synced EQ state */
     int    eq_enabled;
     int    active_preset_idx;

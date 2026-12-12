@@ -7,6 +7,9 @@
 #include "usbaudio_link.h"
 #include "cJSON.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -4098,9 +4101,9 @@ static void draw_usb_dac_detail(const PlatformStatus *st) {
         return;
     }
 
-    /* Hardware summary card (y = 72..214) */
-    ui_fill_round(28, 72, WIN_W - 56, 142, 14, COL_CARD);
-    ui_round_outline(28, 72, WIN_W - 56, 142, 14, 1, COL_ACCENT);
+    /* Hardware summary card (y = 72..240) */
+    ui_fill_round(28, 72, WIN_W - 56, 168, 14, COL_CARD);
+    ui_round_outline(28, 72, WIN_W - 56, 168, 14, 1, COL_ACCENT);
 
     char h1[160], h1r[64], h2[180], h3[180];
     snprintf(h1, sizeof(h1), "设备: %s", g_dac_detail.card_name[0] ? g_dac_detail.card_name : "USB Audio DAC");
@@ -4147,24 +4150,41 @@ static void draw_usb_dac_detail(const PlatformStatus *st) {
     }
     ui_draw_text(F_XS, all_sr, 48, 180, WIN_W - 96, ALIGN_LEFT, COL_ACCENT);
 
+    char hid_line[320];
+    if (ust.hid_connected) {
+        if (ust.hid_last_key[0]) {
+            snprintf(hid_line, sizeof(hid_line), "HID 实体按键: 已连接 (%s · %s) · 最近: %s",
+                     ust.hid_name[0] ? ust.hid_name : "USB HID",
+                     ust.hid_dev[0] ? ust.hid_dev : "event",
+                     ust.hid_last_key);
+        } else {
+            snprintf(hid_line, sizeof(hid_line), "HID 实体按键: 已连接 (%s · %s) · 音量 / 1x暂停 2x下一曲 3x上一曲",
+                     ust.hid_name[0] ? ust.hid_name : "USB HID",
+                     ust.hid_dev[0] ? ust.hid_dev : "event");
+        }
+    } else {
+        snprintf(hid_line, sizeof(hid_line), "HID 实体按键: 未检测到 USB HID 按键接口");
+    }
+    ui_draw_text(F_XS, hid_line, 48, 208, WIN_W - 96, ALIGN_LEFT, ust.hid_connected ? COL_BLUE : COL_DIM);
+
     /* Playback Altsets section */
     char sec[96];
     snprintf(sec, sizeof(sec), "支持的全部播放格式、采样率与 PCM 比特率 (共 %d 组 Altset)", g_dac_detail.num_altsets);
-    ui_draw_text(F_XS, sec, 32, 224, WIN_W - 64, ALIGN_LEFT, COL_GRAY);
+    ui_draw_text(F_XS, sec, 32, 248, WIN_W - 64, ALIGN_LEFT, COL_GRAY);
 
     const int vis = 4;
     if (g_dac_detail.num_altsets == 0) {
-        ui_fill_round(28, 256, WIN_W - 56, 80, 12, COL_CARD);
+        ui_fill_round(28, 278, WIN_W - 56, 80, 12, COL_CARD);
         ui_draw_text(F_S, "未能从 /proc/asound/cardN/stream0 解析到 Altset 信息",
-                     WIN_W / 2, 282, WIN_W - 96, ALIGN_CENTER, COL_DIM);
+                     WIN_W / 2, 304, WIN_W - 96, ALIGN_CENTER, COL_DIM);
     } else {
         for (int r = 0; r < vis; r++) {
             int idx = g_dac_detail_scroll + r;
             if (idx >= g_dac_detail.num_altsets) break;
             const UsbDacAltset *a = &g_dac_detail.altsets[idx];
-            int cy = 256 + r * 112;
-            ui_fill_round(28, cy, WIN_W - 68, 102, 12, COL_CARD);
-            ui_round_outline(28, cy, WIN_W - 68, 102, 12, 1, (SDL_Color){ 48, 58, 82, 255 });
+            int cy = 278 + r * 106;
+            ui_fill_round(28, cy, WIN_W - 68, 98, 12, COL_CARD);
+            ui_round_outline(28, cy, WIN_W - 68, 98, 12, 1, (SDL_Color){ 48, 58, 82, 255 });
 
             char title[128], br_range[96] = "";
             if (a->bit_depth > 0) {
@@ -4228,7 +4248,7 @@ static void draw_usb_dac_detail(const PlatformStatus *st) {
             ui_draw_text(F_XS, br_detail,  46, cy + 70, WIN_W - 104, ALIGN_LEFT, COL_GRAY);
         }
         if (g_dac_detail.num_altsets > vis) {
-            draw_scrollbar(WIN_W - 28, 256, 8, vis * 112 - 10,
+            draw_scrollbar(WIN_W - 28, 278, 8, vis * 106 - 8,
                            g_dac_detail_scroll, vis, g_dac_detail.num_altsets, COL_ACCENT);
         }
     }
@@ -4443,6 +4463,88 @@ static void draw_toast_overlay(void) {
     ui_draw_text(F_S, g_toast, WIN_W / 2, WIN_H - 99, tw - 24, ALIGN_CENTER, COL_WHITE);
 }
 
+/* ============================ External control FIFO (UsbAudioBrick DAC HID) ============================ */
+#define KIKOERU_PID_PATH "/tmp/kikoeru.pid"
+#define KIKOERU_CTL_PATH "/tmp/kikoeru.ctl"
+
+static Uint32       g_ctl_ev_type = 0;
+static volatile int g_ctl_quit = 0;
+static pthread_t    g_ctl_thr;
+static int          g_ctl_thr_ok = 0;
+
+static void *ctl_thread_fn(void *arg) {
+    (void)arg;
+    int fd = open(KIKOERU_CTL_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    char buf[256];
+    while (!g_ctl_quit) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        int pr = poll(&p, 1, 200);
+        if (pr <= 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        buf[n] = '\0';
+        char *saveptr = NULL;
+        for (char *l = strtok_r(buf, "\r\n", &saveptr); l; l = strtok_r(NULL, "\r\n", &saveptr)) {
+            int code = (strcmp(l, "toggle") == 0) ? 1 :
+                       (strcmp(l, "play") == 0)   ? 2 :
+                       (strcmp(l, "pause") == 0)  ? 3 :
+                       (strcmp(l, "next") == 0)   ? 4 :
+                       (strcmp(l, "prev") == 0)   ? 5 : 0;
+            if (code && !g_ctl_quit && g_ctl_ev_type != 0 && g_ctl_ev_type != (Uint32)-1) {
+                SDL_Event ev;
+                SDL_zero(ev);
+                ev.type = g_ctl_ev_type;
+                ev.user.code = code;
+                SDL_PushEvent(&ev);
+            }
+        }
+    }
+    close(fd);
+    return NULL;
+}
+
+static void ctl_fifo_start(void) {
+    FILE *pf = fopen(KIKOERU_PID_PATH, "w");
+    if (pf) {
+        fprintf(pf, "%d\n", (int)getpid());
+        fclose(pf);
+    }
+    unlink(KIKOERU_CTL_PATH);
+    mkfifo(KIKOERU_CTL_PATH, 0666);
+    g_ctl_ev_type = SDL_RegisterEvents(1);
+    g_ctl_quit = 0;
+    if (pthread_create(&g_ctl_thr, NULL, ctl_thread_fn, NULL) == 0) {
+        g_ctl_thr_ok = 1;
+    }
+}
+
+static void ctl_fifo_stop(void) {
+    g_ctl_quit = 1;
+    if (g_ctl_thr_ok) {
+        pthread_join(g_ctl_thr, NULL);
+        g_ctl_thr_ok = 0;
+    }
+    unlink(KIKOERU_CTL_PATH);
+    unlink(KIKOERU_PID_PATH);
+}
+
+static void handle_ctl_cmd(int code) {
+    if (code == 1) {
+        engine_toggle_pause();
+    } else if (code == 2) {
+        engine_set_pause(0);
+    } else if (code == 3) {
+        engine_set_pause(1);
+    } else if (code == 4) {
+        engine_next();
+    } else if (code == 5) {
+        engine_prev();
+    }
+    g_ui_dirty = 1;
+}
+
 static void crash_handler(int sig) {
     char buf[32] = "FATAL: caught signal ";
     size_t pos = 21;
@@ -4508,6 +4610,7 @@ int main(int argc, char **argv) {
         pthread_create(&g_cover_thr[i], NULL, cover_thread_fn, NULL);
     }
     pthread_create(&g_api_thr, NULL, api_thread_fn, NULL);
+    ctl_fifo_start();
 
     if (!platform_wifi_is_connected()) {
         g_startup_first_fetch = 0;
@@ -4537,6 +4640,10 @@ int main(int argc, char **argv) {
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            if (g_ctl_ev_type != 0 && ev.type == g_ctl_ev_type) {
+                handle_ctl_cmd(ev.user.code);
+                continue;
+            }
             InputEvent ie;
             platform_translate_event(&ev, &ie);
             if (ie.kind == INPUT_QUIT) {
@@ -4943,6 +5050,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    ctl_fifo_stop();
     set_dim_mode_with_eq(0);
     resume_capture_current(1);
     platform_keep_awake_shutdown();
