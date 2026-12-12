@@ -5,6 +5,8 @@
 #include "engine.h"
 #include "download.h"
 #include "usbaudio_link.h"
+#include "ui_opt_popup.h"
+#include "scr_hw.h"
 #include "cJSON.h"
 
 #include <errno.h>
@@ -28,7 +30,8 @@ typedef enum {
     SCR_NOW,
     SCR_DL_QUEUE,
     SCR_USB_AUDIO,
-    SCR_USB_DAC_DETAIL
+    SCR_USB_DAC_DETAIL,
+    SCR_HW
 } ScreenMode;
 
 typedef enum {
@@ -56,6 +59,8 @@ static const SDL_Color COL_BLUE     = { 110, 180, 250, 255 };
 static const SDL_Color COL_BLUE_BG  = { 34, 58, 92, 255 };
 static const SDL_Color COL_ERR      = { 235, 100, 100, 255 };
 static const SDL_Color COL_ERR_BG   = { 92, 34, 42, 255 };
+static const SDL_Color COL_PURP     = { 188, 138, 255, 255 };
+static const SDL_Color COL_PURP_BG  = { 54, 36, 84, 255 };
 
 static const char *TAB_NAMES[UI_TAB_COUNT] = {
     "最新", "发售", "随机", "历史", "收藏", "本地"
@@ -86,15 +91,21 @@ static int           g_net_fail_streak = 0;
 static int           g_want_poweroff = 0;
 static int           g_keep_awake_cfg = 1; /* Prevent Stock OS suspend & grab Power key (default ON) */
 
-/* USB Audio linkage settings & state */
+/* USB Audio linkage & SoC Oversampling settings & state */
 #define USB_OPT_COUNT 8
 static UsbLinkConfig g_usb_cfg = { 1, 1, 1, USB_HOTPLUG_MODE_FULL, USB_DIM_EQ_NONE };
 static ScreenMode    g_usb_prev_scr = SCR_WORKS;
+static ScreenMode    g_hw_prev_scr = SCR_WORKS;
+static ScreenMode    g_dac_detail_prev_scr = SCR_USB_AUDIO;
 static int           g_usb_sel = 0;
 static UsbDacDetail  g_dac_detail;
 static int           g_dac_detail_scroll = 0;
 static int           g_dim_eq_applied = 0;
 static char          g_dim_eq_saved_id[32] = "";
+static OsAlgo        g_os_algo = OS_ALGO_OFF;
+static OsMult        g_os_mult = OS_MULT_MAX;
+static int           g_os_headroom = 1;
+static int           g_dop_saved_eq = -1;
 
 static void apply_usb_audio_route(int force_pause) {
     EngineAudioConfig ecfg;
@@ -111,6 +122,28 @@ static void apply_usb_audio_route(int force_pause) {
         for (int i = 0; i < ecfg.num_supported_rates; i++) {
             ecfg.supported_rates[i] = ust.supported_rates[i];
         }
+        ecfg.dac_fmt_mask = ust.dac_fmt_mask;
+        ecfg.sw_vol_fallback = ust.sw_vol_fallback ? 1 : 0;
+        ecfg.oversample_algo = g_os_algo;
+        ecfg.oversample_mult = g_os_mult;
+        ecfg.oversample_headroom = g_os_headroom ? 1 : 0;
+
+        /* DoP DSD requires bit-exact passthrough: auto-bypass USB EQ while DoP is active */
+        int want_dop = (os_algo_meta(g_os_algo)->is_dsd && !ust.sw_vol_fallback && g_usb_cfg.hi_res_32bit);
+        if (want_dop) {
+            if (g_dop_saved_eq < 0 && ust.eq_enabled) {
+                g_dop_saved_eq = 1;
+                usbaudio_link_set_eq_enabled(0);
+            }
+        } else if (g_dop_saved_eq >= 0) {
+            int restore = g_dop_saved_eq;
+            g_dop_saved_eq = -1;
+            if (restore) usbaudio_link_set_eq_enabled(1);
+        }
+    } else if (g_dop_saved_eq >= 0) {
+        int restore = g_dop_saved_eq;
+        g_dop_saved_eq = -1;
+        if (restore && ust.daemon_alive) usbaudio_link_set_eq_enabled(1);
     }
     engine_reconfigure_audio(&ecfg, force_pause);
 }
@@ -178,6 +211,12 @@ static void settings_load(void) {
             if (v >= 0 && v < USB_DIM_EQ_COUNT) g_usb_cfg.dim_eq_preset = v;
         } else if (sscanf(line, "keep_awake=%d", &v) == 1) {
             g_keep_awake_cfg = (v != 0);
+        } else if (sscanf(line, "os_algo=%d", &v) == 1) {
+            if (v >= 0 && v < OS_ALGO_COUNT) g_os_algo = (OsAlgo)v;
+        } else if (sscanf(line, "os_mult=%d", &v) == 1) {
+            if (v >= 0 && v < OS_MULT_COUNT) g_os_mult = (OsMult)v;
+        } else if (sscanf(line, "os_headroom=%d", &v) == 1) {
+            g_os_headroom = (v != 0);
         }
     }
     fclose(f);
@@ -189,7 +228,8 @@ static void settings_save(void) {
     fprintf(f,
             "led_override=%d\ncpu_uv_mode=%d\ncpu_mode=%d\neco_mode=%d\nsleep_action=%d\n"
             "usb_link_enabled=%d\nusb_hi_res_32bit=%d\nusb_native_rate=%d\n"
-            "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nkeep_awake=%d\n",
+            "usb_hotplug_mode=%d\nusb_dim_eq_preset=%d\nkeep_awake=%d\n"
+            "os_algo=%d\nos_mult=%d\nos_headroom=%d\n",
             platform_led_get_override() ? 1 : 0,
             (int)platform_cpu_uv_get_mode(),
             (int)platform_cpu_get_mode(),
@@ -200,7 +240,10 @@ static void settings_save(void) {
             g_usb_cfg.native_rate ? 1 : 0,
             g_usb_cfg.hotplug_mode,
             g_usb_cfg.dim_eq_preset,
-            g_keep_awake_cfg ? 1 : 0);
+            g_keep_awake_cfg ? 1 : 0,
+            (int)g_os_algo,
+            (int)g_os_mult,
+            g_os_headroom ? 1 : 0);
     fclose(f);
     rename("kikoeru.cfg.tmp", "kikoeru.cfg");
 }
@@ -1281,6 +1324,7 @@ typedef enum {
     ACT_NOW_SLEEP_ACT,
     ACT_NOW_LRC_OFF,
     ACT_NOW_USB_EQ,
+    ACT_NOW_HW_OS,
     ACT_NOW_QUEUE_PICK,
     ACT_FILTER_CIRCLE,
     ACT_FILTER_VA,
@@ -1289,7 +1333,21 @@ typedef enum {
     ACT_REFRESH_RANDOM
 } ModalAction;
 
-#define MODAL_MAX_ITEMS 8
+#define MODAL_MAX_ITEMS 10
+
+/* OptPopup tags for main.c menus / modals / USB screen */
+enum {
+    POP_MENU_SLEEP = 1,
+    POP_MENU_SLEEP_ACT,
+    POP_NOW_REPEAT,
+    POP_NOW_SLEEP,
+    POP_NOW_SLEEP_ACT,
+    POP_NOW_USB_EQ,
+    POP_LOCAL_SORT,
+    POP_USB_HOTPLUG,
+    POP_USB_EQ_PRESET,
+    POP_USB_DIM_EQ
+};
 static int         g_modal_open = 0;
 static char        g_modal_title[96];
 static char        g_modal_sub[256];
@@ -1540,7 +1598,7 @@ static void open_local_work_modal(const DlWorkEntry *e) {
     snprintf(sub, sizeof(sub), "RJ%d  ·  %d 轨  ·  %s", e->work.id, e->downloaded_tracks, sz);
     modal_begin("本地作品管理", sub, &e->work, -1, 0);
     modal_add("离线浏览 / 播放", ACT_OPEN_LOCAL_WORK, 0);
-    snprintf(sort_lbl, sizeof(sort_lbl), "排序方式: %s  (左右切换)", local_sort_label(g_local_sort));
+    snprintf(sort_lbl, sizeof(sort_lbl), "排序方式: %s  ›", local_sort_label(g_local_sort));
     modal_add(sort_lbl, ACT_LOCAL_SORT, 0);
     modal_add("查看下载队列", ACT_OPEN_DL_QUEUE, 0);
     modal_add("重新扫描本地文件", ACT_RESCAN_LOCAL, 0);
@@ -1636,7 +1694,7 @@ static void open_now_quick_modal(int keep_sel) {
         snprintf(lbl, sizeof(lbl), "队列选轨 (%d / %d)", sn.valid ? (sn.track_idx + 1) : 1, g_queue_n);
         modal_add(lbl, ACT_NOW_QUEUE_PICK, 0);
     }
-    snprintf(lbl, sizeof(lbl), "播放模式: %s  (左右切换)", repeat_mode_label(engine_get_repeat()));
+    snprintf(lbl, sizeof(lbl), "播放模式: %s  ›", repeat_mode_label(engine_get_repeat()));
     modal_add(lbl, ACT_NOW_REPEAT, 0);
 
     snprintf(lbl, sizeof(lbl), "字幕偏移: %+.1fs  (左右微调 / A归零)", (double)g_lrc_offset_ms / 1000.0);
@@ -1646,19 +1704,25 @@ static void open_now_quick_modal(int keep_sel) {
         UsbLinkState ust;
         usbaudio_link_get_state(&ust);
         if (ust.eq_enabled) {
-            snprintf(lbl, sizeof(lbl), "USB EQ: %s  (左右切换 / A开关)", ust.active_preset_name);
+            snprintf(lbl, sizeof(lbl), "USB EQ: %s  ›", ust.active_preset_name);
         } else {
-            snprintf(lbl, sizeof(lbl), "USB EQ: 已旁路  (左右切换 / A开关)");
+            snprintf(lbl, sizeof(lbl), "USB EQ: 已旁路  ›");
         }
         modal_add(lbl, ACT_NOW_USB_EQ, 0);
     }
 
+    {
+        const OsAlgoMeta *om = os_algo_meta(g_os_algo);
+        snprintf(lbl, sizeof(lbl), "SoC 超采样: %s  ›", om->name_zh);
+        modal_add(lbl, ACT_NOW_HW_OS, 0);
+    }
+
     /* Group 2: Sleep timer & expiration action */
     format_sleep_status(slp, sizeof(slp), SDL_GetTicks());
-    snprintf(lbl, sizeof(lbl), "睡眠定时: %s  (左右切换)", slp);
+    snprintf(lbl, sizeof(lbl), "睡眠定时: %s  ›", slp);
     modal_add(lbl, ACT_NOW_SLEEP, 0);
 
-    snprintf(lbl, sizeof(lbl), "到时操作: %s  (左右切换)", sleep_action_label(g_sleep_action));
+    snprintf(lbl, sizeof(lbl), "到时操作: %s  ›", sleep_action_label(g_sleep_action));
     modal_add(lbl, ACT_NOW_SLEEP_ACT, 0);
 
     /* Group 3: Offline download & close */
@@ -1848,37 +1912,55 @@ static void execute_modal_action(ModalAction act) {
         g_want_quit = 1;
         break;
     case ACT_NOW_REPEAT: {
-        RepeatMode next = (RepeatMode)(((int)engine_get_repeat() + 1) % REPEAT_COUNT);
-        engine_set_repeat(next);
-        char msg[64];
-        snprintf(msg, sizeof(msg), "播放模式: %s", repeat_mode_label(next));
-        show_toast(msg);
-        open_now_quick_modal(1);
+        g_modal_open = 1;
+        const char *opts[REPEAT_COUNT];
+        for (int i = 0; i < REPEAT_COUNT; i++) opts[i] = repeat_mode_label((RepeatMode)i);
+        opt_popup_open(POP_NOW_REPEAT, "播放循环模式", opts, REPEAT_COUNT, (int)engine_get_repeat());
         break;
     }
-    case ACT_NOW_SLEEP:
-        step_sleep_mode(1);
-        open_now_quick_modal(1);
+    case ACT_NOW_SLEEP: {
+        g_modal_open = 1;
+        const char *opts[SLEEP_COUNT];
+        for (int i = 0; i < SLEEP_COUNT; i++) opts[i] = sleep_mode_label((SleepMode)i);
+        opt_popup_open(POP_NOW_SLEEP, "睡眠定时", opts, SLEEP_COUNT, (int)g_sleep_mode);
         break;
-    case ACT_NOW_SLEEP_ACT:
-        step_sleep_action(1);
-        open_now_quick_modal(1);
+    }
+    case ACT_NOW_SLEEP_ACT: {
+        g_modal_open = 1;
+        const char *opts[SLEEP_ACT_COUNT];
+        for (int i = 0; i < SLEEP_ACT_COUNT; i++) opts[i] = sleep_action_label((SleepAction)i);
+        opt_popup_open(POP_NOW_SLEEP_ACT, "定时结束动作", opts, SLEEP_ACT_COUNT, (int)g_sleep_action);
         break;
+    }
     case ACT_NOW_LRC_OFF:
         g_lrc_offset_ms = 0;
         show_toast("字幕偏移已归零");
         open_now_quick_modal(1);
         break;
     case ACT_NOW_USB_EQ: {
+        g_modal_open = 1;
         UsbLinkState ust;
         usbaudio_link_get_state(&ust);
-        int next_en = !ust.eq_enabled;
-        if (usbaudio_link_set_eq_enabled(next_en) == 0) {
-            show_toast(next_en ? "USB 全局 EQ 已开启" : "USB 全局 EQ 已旁路");
+        int n = usbaudio_link_preset_count();
+        const char *opts[OPT_POPUP_MAX];
+        int cnt = 0;
+        opts[cnt++] = "直通关闭 (Bypass)";
+        for (int i = 0; i < n && cnt < OPT_POPUP_MAX; i++) {
+            opts[cnt++] = usbaudio_link_preset_name(i);
         }
-        open_now_quick_modal(1);
+        int cur = ust.eq_enabled ? (ust.active_preset_idx + 1) : 0;
+        if (cur >= cnt) cur = 0;
+        opt_popup_open(POP_NOW_USB_EQ, "USB 全局 EQ 预设", opts, cnt, cur);
         break;
     }
+    case ACT_NOW_HW_OS:
+        if (g_scr != SCR_HW && g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) {
+            g_hw_prev_scr = g_scr;
+        }
+        scr_hw_open(HW_TAB_OS);
+        g_scr = SCR_HW;
+        usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
+        break;
     case ACT_NOW_QUEUE_PICK:
         if (g_queue && g_queue_n > 0) {
             EngineSnap sn;
@@ -1916,19 +1998,12 @@ static void execute_modal_action(ModalAction act) {
             post_current_works();
         }
         break;
-    case ACT_LOCAL_SORT:
-        g_local_sort = (g_local_sort + 1) % 3;
-        refresh_local_cache();
-        {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "本地排序: %s", local_sort_label(g_local_sort));
-            show_toast(msg);
-        }
-        if (g_local_sel >= 0 && g_local_sel < g_local_count) {
-            open_local_work_modal(&g_local_works[g_local_sel]);
-            g_modal_sel = 1;
-        }
+    case ACT_LOCAL_SORT: {
+        g_modal_open = 1;
+        const char *opts[3] = { local_sort_label(0), local_sort_label(1), local_sort_label(2) };
+        opt_popup_open(POP_LOCAL_SORT, "本地作品排序方式", opts, 3, g_local_sort);
         break;
+    }
     case ACT_REFRESH_RANDOM:
         g_page = 1;
         g_works_nav_tail = 0;
@@ -1940,77 +2015,6 @@ static void execute_modal_action(ModalAction act) {
 }
 
 /* ---------------- Actions ---------------- */
-static void fmt_mv_x10(int mv_x10, char *out, size_t n) {
-    if ((mv_x10 % 10) == 0) snprintf(out, n, "%d", mv_x10 / 10);
-    else                    snprintf(out, n, "%d.%d", mv_x10 / 10, mv_x10 % 10);
-}
-
-static void step_cpu_mode(int delta) {
-    int next = ((int)platform_cpu_get_mode() + delta + CPU_MODE_COUNT) % CPU_MODE_COUNT;
-    platform_cpu_set_mode((CpuMode)next);
-    settings_save();
-    char msg[128];
-    int mhz = platform_cpu_applied_mhz();
-    int uv_mv = platform_cpu_uv_applied_mv_x10();
-    int vcpu = platform_cpu_vcpu_mv_x10();
-    if (mhz > 0 && uv_mv > 0 && vcpu > 0) {
-        char uvs[16], vcs[16];
-        fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
-        fmt_mv_x10(vcpu, vcs, sizeof(vcs));
-        snprintf(msg, sizeof(msg), "亮屏 CPU: %s (%dMHz · -%smV → %smV)",
-                 platform_cpu_mode_label((CpuMode)next), mhz, uvs, vcs);
-    } else if (mhz > 0) {
-        snprintf(msg, sizeof(msg), "亮屏 CPU: %s (%dMHz)", platform_cpu_mode_label((CpuMode)next), mhz);
-    } else {
-        snprintf(msg, sizeof(msg), "亮屏 CPU: %s", platform_cpu_mode_label((CpuMode)next));
-    }
-    show_toast(msg);
-}
-
-static void step_cpu_uv_mode(int delta) {
-    if (!platform_cpu_uv_available()) {
-        show_toast("未检测到 tcs4838 降压芯片，无法启用降压");
-        return;
-    }
-    int next = ((int)platform_cpu_uv_get_mode() + delta + CPU_UV_COUNT) % CPU_UV_COUNT;
-    platform_cpu_uv_set_mode((CpuUvMode)next);
-    settings_save();
-    char msg[128];
-    int uv_mv = platform_cpu_uv_applied_mv_x10();
-    int vcpu = platform_cpu_vcpu_mv_x10();
-    if (next == CPU_UV_OFF) {
-        snprintf(msg, sizeof(msg), "CPU 降压: %s", platform_cpu_uv_mode_label((CpuUvMode)next));
-    } else if (uv_mv > 0 && vcpu > 0) {
-        char uvs[16], vcs[16];
-        fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
-        fmt_mv_x10(vcpu, vcs, sizeof(vcs));
-        snprintf(msg, sizeof(msg), "CPU 降压: %s (-%smV → %smV)",
-                 platform_cpu_uv_mode_label((CpuUvMode)next), uvs, vcs);
-    } else {
-        snprintf(msg, sizeof(msg), "CPU 降压: %s (切换非默认 CPU 或息屏省电后生效)",
-                 platform_cpu_uv_mode_label((CpuUvMode)next));
-    }
-    show_toast(msg);
-}
-
-static void step_eco_mode(int delta) {
-    int next = ((int)platform_eco_get_mode() + delta + ECO_MODE_COUNT) % ECO_MODE_COUNT;
-    platform_eco_set_mode((EcoMode)next);
-    settings_save();
-    char msg[128];
-    int eco_khz = (next == ECO_MODE_LIGHT) ? 816000 : ((next == ECO_MODE_BALANCED) ? 600000 : ((next == ECO_MODE_EXTREME) ? 408000 : 0));
-    int steps = (platform_cpu_uv_available() && eco_khz > 0)
-                ? platform_cpu_uv_steps_for_khz(eco_khz, platform_cpu_uv_get_mode()) : 0;
-    if (steps > 0) {
-        char uvs[16];
-        fmt_mv_x10(steps * 125, uvs, sizeof(uvs));
-        snprintf(msg, sizeof(msg), "息屏省电: %s (降压 -%smV)", platform_eco_mode_label((EcoMode)next), uvs);
-    } else {
-        snprintf(msg, sizeof(msg), "息屏省电: %s", platform_eco_mode_label((EcoMode)next));
-    }
-    show_toast(msg);
-}
-
 static void set_offline_mode(int on, const char *toast_msg) {
     int want = (on != 0);
     g_offline_mode = want;
@@ -2044,7 +2048,112 @@ static void set_offline_mode(int on, const char *toast_msg) {
 }
 
 static int menu_right_count(void) {
-    return usbaudio_link_app_installed() ? 7 : 6;
+    return usbaudio_link_app_installed() ? 3 : 2;
+}
+
+static void open_hw_screen_tab(int tab) {
+    if (g_scr != SCR_HW && g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) {
+        g_hw_prev_scr = g_scr;
+    }
+    scr_hw_open(tab);
+    g_scr = SCR_HW;
+    usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
+    g_ui_dirty = 1;
+}
+
+static void apply_sleep_mode_exact(SleepMode next) {
+    int delta = ((int)next - (int)g_sleep_mode + SLEEP_COUNT) % SLEEP_COUNT;
+    if (delta == 0) {
+        g_sleep_mode = next;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "睡眠定时: %s", sleep_mode_label(g_sleep_mode));
+        show_toast(msg);
+        return;
+    }
+    step_sleep_mode(delta);
+}
+
+static void handle_opt_popup_result(int tag, int picked) {
+    if (scr_hw_handle_popup_result(tag, picked)) return;
+    char msg[128];
+    switch (tag) {
+    case POP_MENU_SLEEP:
+    case POP_NOW_SLEEP:
+        if (picked >= 0 && picked < SLEEP_COUNT) {
+            apply_sleep_mode_exact((SleepMode)picked);
+        }
+        if (tag == POP_NOW_SLEEP && g_modal_open) open_now_quick_modal(1);
+        break;
+    case POP_MENU_SLEEP_ACT:
+    case POP_NOW_SLEEP_ACT:
+        if (picked >= 0 && picked < SLEEP_ACT_COUNT) {
+            g_sleep_action = (SleepAction)picked;
+            settings_save();
+            snprintf(msg, sizeof(msg), "到时操作: %s", sleep_action_label(g_sleep_action));
+            show_toast(msg);
+        }
+        if (tag == POP_NOW_SLEEP_ACT && g_modal_open) open_now_quick_modal(1);
+        break;
+    case POP_NOW_REPEAT:
+        if (picked >= 0 && picked < REPEAT_COUNT) {
+            engine_set_repeat((RepeatMode)picked);
+            snprintf(msg, sizeof(msg), "播放模式: %s", repeat_mode_label((RepeatMode)picked));
+            show_toast(msg);
+        }
+        if (g_modal_open) open_now_quick_modal(1);
+        break;
+    case POP_NOW_USB_EQ:
+        if (picked == 0) {
+            if (usbaudio_link_set_eq_enabled(0) == 0) show_toast("USB 全局 EQ 已旁路");
+        } else {
+            int pidx = picked - 1;
+            usbaudio_link_set_eq_enabled(1);
+            if (usbaudio_link_select_preset(pidx) == 0) {
+                snprintf(msg, sizeof(msg), "USB EQ: %s", usbaudio_link_preset_name(pidx));
+                show_toast(msg);
+            }
+        }
+        if (g_modal_open) open_now_quick_modal(1);
+        break;
+    case POP_LOCAL_SORT:
+        if (picked >= 0 && picked < 3) {
+            g_local_sort = picked;
+            refresh_local_cache();
+            snprintf(msg, sizeof(msg), "本地排序: %s", local_sort_label(g_local_sort));
+            show_toast(msg);
+        }
+        if (g_modal_open && g_local_sel >= 0 && g_local_sel < g_local_count) {
+            open_local_work_modal(&g_local_works[g_local_sel]);
+            g_modal_sel = 1;
+        }
+        break;
+    case POP_USB_HOTPLUG:
+        if (picked >= 0 && picked < USB_HOTPLUG_MODE_COUNT) {
+            g_usb_cfg.hotplug_mode = picked;
+            settings_save();
+            snprintf(msg, sizeof(msg), "热插拔响应: %s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
+            show_toast(msg);
+        }
+        break;
+    case POP_USB_EQ_PRESET:
+        if (picked >= 0 && picked < usbaudio_link_preset_count()) {
+            if (usbaudio_link_select_preset(picked) == 0) {
+                snprintf(msg, sizeof(msg), "EQ 预设: %s", usbaudio_link_preset_name(picked));
+                show_toast(msg);
+            }
+        }
+        break;
+    case POP_USB_DIM_EQ:
+        if (picked >= 0 && picked < USB_DIM_EQ_COUNT) {
+            g_usb_cfg.dim_eq_preset = picked;
+            settings_save();
+            snprintf(msg, sizeof(msg), "暗夜自动切 EQ: %s", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
+            show_toast(msg);
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 static int menu_col_count(int col) {
@@ -2066,6 +2175,7 @@ static void open_usb_dac_detail(void) {
         show_toast("当前未接入外部 USB DAC");
         return;
     }
+    if (g_scr != SCR_USB_DAC_DETAIL) g_dac_detail_prev_scr = g_scr;
     g_dac_detail_scroll = 0;
     g_scr = SCR_USB_DAC_DETAIL;
     g_ui_dirty = 1;
@@ -2089,7 +2199,7 @@ static void step_usb_audio_option(int opt, int d) {
         g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
         settings_save();
         if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
-        show_toast(g_usb_cfg.hi_res_32bit ? "高位深管线: 32-bit 浮点直通" : "高位深管线: 标准 16-bit");
+        show_toast(g_usb_cfg.hi_res_32bit ? "高位深管线: 32-bit 整数无损直通" : "高位深管线: 标准 16-bit");
         break;
     case 3: /* USB 采样率策略 */
         g_usb_cfg.native_rate = !g_usb_cfg.native_rate;
@@ -2132,6 +2242,12 @@ static void step_usb_audio_option(int opt, int d) {
 
 static void handle_dir(int bt) {
     if (platform_is_dim_mode()) return;
+
+    if (opt_popup_is_open()) {
+        int picked = -1;
+        opt_popup_input(bt, &picked);
+        return;
+    }
 
     if (g_qpick_open) {
         if (g_queue_n > 0) {
@@ -2192,7 +2308,7 @@ static void handle_dir(int bt) {
                     g_local_sort = (g_local_sort + d + 3) % 3;
                     refresh_local_cache();
                     snprintf(g_modal_labels[g_modal_sel], sizeof(g_modal_labels[g_modal_sel]),
-                             "排序方式: %s  (左右切换)", local_sort_label(g_local_sort));
+                             "排序方式: %s  ›", local_sort_label(g_local_sort));
                 }
             }
         }
@@ -2205,39 +2321,10 @@ static void handle_dir(int bt) {
         if (bt == BT_UP) g_menu_sel = (g_menu_sel + rcnt - 1) % rcnt;
         else if (bt == BT_DOWN) g_menu_sel = (g_menu_sel + 1) % rcnt;
         else if (bt == BT_LEFT || bt == BT_RIGHT) {
-            int d = (bt == BT_RIGHT) ? 1 : -1;
-            if (g_menu_col == 0) {
-                if (g_menu_sel == 0) {
-                    step_sleep_mode(d);
-                } else if (g_menu_sel == 1) {
-                    step_sleep_action(d);
-                } else if (g_menu_sel == 4) {
-                    set_offline_mode(!g_offline_mode, NULL);
-                } else {
-                    g_menu_col = 1;
-                    int nc = menu_col_count(1);
-                    if (g_menu_sel >= nc) g_menu_sel = nc - 1;
-                }
-            } else {
-                if (g_menu_sel == 0) {
-                    toggle_keep_awake_opt();
-                } else if (g_menu_sel == 1) {
-                    step_eco_mode(d);
-                } else if (g_menu_sel == 2) {
-                    step_cpu_mode(d);
-                } else if (g_menu_sel == 3) {
-                    step_cpu_uv_mode(d);
-                } else if (g_menu_sel == 4) {
-                    int next_led = !platform_led_get_override();
-                    platform_led_set_override(next_led);
-                    settings_save();
-                    show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-                } else {
-                    g_menu_col = 0;
-                    int nc = menu_col_count(0);
-                    if (g_menu_sel >= nc) g_menu_sel = nc - 1;
-                }
-            }
+            /* D-pad defaults to pure navigation mode; Left/Right switches columns */
+            g_menu_col = 1 - g_menu_col;
+            int nc = menu_col_count(g_menu_col);
+            if (g_menu_sel >= nc) g_menu_sel = nc - 1;
         }
         return;
     }
@@ -2306,6 +2393,8 @@ static void handle_dir(int bt) {
         int max_scroll = g_dac_detail.num_altsets > 4 ? g_dac_detail.num_altsets - 4 : 0;
         if (bt == BT_UP && g_dac_detail_scroll > 0) g_dac_detail_scroll--;
         else if (bt == BT_DOWN && g_dac_detail_scroll < max_scroll) g_dac_detail_scroll++;
+    } else if (g_scr == SCR_HW) {
+        scr_hw_handle_dir(bt);
     } else if (g_scr == SCR_NOW) {
         if (bt == BT_LEFT) { g_resume_prompt_active = 0; queue_seek_delta(-10.0); }
         else if (bt == BT_RIGHT) { g_resume_prompt_active = 0; queue_seek_delta(10.0); }
@@ -2341,6 +2430,14 @@ static void handle_press(int bt) {
         return;
     }
 
+    if (opt_popup_is_open()) {
+        int tag = opt_popup_tag();
+        int picked = -1;
+        int rc = opt_popup_input(bt, &picked);
+        if (rc == 1) handle_opt_popup_result(tag, picked);
+        return;
+    }
+
     if (g_qpick_open) {
         if (bt == BT_B || bt == BT_X || bt == BT_MENU) {
             g_qpick_open = 0;
@@ -2364,6 +2461,10 @@ static void handle_press(int bt) {
     }
 
     if (bt == BT_MENU) {
+        if (g_scr == SCR_HW && scr_hw_has_modal()) {
+            scr_hw_handle_press(bt);
+            return;
+        }
         g_menu_open = !g_menu_open;
         g_menu_col = 0;
         g_menu_sel = 0;
@@ -2374,15 +2475,27 @@ static void handle_press(int bt) {
         if (bt == BT_B) {
             g_menu_open = 0;
         } else if (bt == BT_L1 || bt == BT_R1) {
-            g_menu_col = 1 - g_menu_col;
-            int nc = menu_col_count(g_menu_col);
-            if (g_menu_sel >= nc) g_menu_sel = nc - 1;
+            /* L1/R1 quick-steps the currently focused option in-place */
+            int d = (bt == BT_R1) ? 1 : -1;
+            if (g_menu_col == 0) {
+                if (g_menu_sel == 0) {
+                    step_sleep_mode(d);
+                } else if (g_menu_sel == 1) {
+                    step_sleep_action(d);
+                } else if (g_menu_sel == 4) {
+                    set_offline_mode(!g_offline_mode, NULL);
+                }
+            }
         } else if (bt == BT_A) {
             if (g_menu_col == 0) {
                 if (g_menu_sel == 0) {
-                    step_sleep_mode(1);
+                    const char *opts[SLEEP_COUNT];
+                    for (int i = 0; i < SLEEP_COUNT; i++) opts[i] = sleep_mode_label((SleepMode)i);
+                    opt_popup_open(POP_MENU_SLEEP, "睡眠定时", opts, SLEEP_COUNT, (int)g_sleep_mode);
                 } else if (g_menu_sel == 1) {
-                    step_sleep_action(1);
+                    const char *opts[SLEEP_ACT_COUNT];
+                    for (int i = 0; i < SLEEP_ACT_COUNT; i++) opts[i] = sleep_action_label((SleepAction)i);
+                    opt_popup_open(POP_MENU_SLEEP_ACT, "定时结束动作", opts, SLEEP_ACT_COUNT, (int)g_sleep_action);
                 } else if (g_menu_sel == 2) {
                     g_menu_open = 0;
                     if (g_scr != SCR_DL_QUEUE) g_dl_prev_scr = g_scr;
@@ -2432,19 +2545,9 @@ static void handle_press(int bt) {
                 int show_usb = usbaudio_link_app_installed();
                 int quit_idx = menu_right_count() - 1;
                 if (g_menu_sel == 0) {
-                    toggle_keep_awake_opt();
-                } else if (g_menu_sel == 1) {
-                    step_eco_mode(1);
-                } else if (g_menu_sel == 2) {
-                    step_cpu_mode(1);
-                } else if (g_menu_sel == 3) {
-                    step_cpu_uv_mode(1);
-                } else if (g_menu_sel == 4) {
-                    int next_led = !platform_led_get_override();
-                    platform_led_set_override(next_led);
-                    settings_save();
-                    show_toast(next_led ? "全局灯光已开启" : "全局灯光已关闭");
-                } else if (show_usb && g_menu_sel == 5) {
+                    g_menu_open = 0;
+                    open_hw_screen_tab(HW_TAB_POWER);
+                } else if (show_usb && g_menu_sel == 1) {
                     if (usbaudio_link_daemon_alive()) {
                         g_menu_open = 0;
                         if (g_scr != SCR_USB_AUDIO && g_scr != SCR_USB_DAC_DETAIL) g_usb_prev_scr = g_scr;
@@ -2702,13 +2805,31 @@ static void handle_press(int bt) {
                 } else {
                     show_toast("启动 UsbAudio 服务失败");
                 }
+            } else if (g_usb_sel == 4) {
+                const char *opts[USB_HOTPLUG_MODE_COUNT];
+                for (int i = 0; i < USB_HOTPLUG_MODE_COUNT; i++) opts[i] = usbaudio_link_hotplug_mode_label(i);
+                opt_popup_open(POP_USB_HOTPLUG, "热插拔自动响应", opts, USB_HOTPLUG_MODE_COUNT, g_usb_cfg.hotplug_mode);
+            } else if (g_usb_sel == 6) {
+                UsbLinkState ust;
+                usbaudio_link_get_state(&ust);
+                int n = usbaudio_link_preset_count();
+                if (n > 0) {
+                    const char *opts[OPT_POPUP_MAX];
+                    int cnt = n < OPT_POPUP_MAX ? n : OPT_POPUP_MAX;
+                    for (int i = 0; i < cnt; i++) opts[i] = usbaudio_link_preset_name(i);
+                    opt_popup_open(POP_USB_EQ_PRESET, "当前 USB EQ 预设", opts, cnt, ust.active_preset_idx);
+                }
+            } else if (g_usb_sel == 7) {
+                const char *opts[USB_DIM_EQ_COUNT];
+                for (int i = 0; i < USB_DIM_EQ_COUNT; i++) opts[i] = usbaudio_link_dim_eq_label(i);
+                opt_popup_open(POP_USB_DIM_EQ, "暗夜模式自动切 EQ", opts, USB_DIM_EQ_COUNT, g_usb_cfg.dim_eq_preset);
             } else {
                 step_usb_audio_option(g_usb_sel, 1);
             }
         }
     } else if (g_scr == SCR_USB_DAC_DETAIL) {
         if (bt == BT_B) {
-            g_scr = SCR_USB_AUDIO;
+            g_scr = (g_dac_detail_prev_scr == SCR_USB_DAC_DETAIL) ? SCR_USB_AUDIO : g_dac_detail_prev_scr;
         } else if (bt == BT_A) {
             usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
             if (usbaudio_link_get_dac_detail(&g_dac_detail) == 0) {
@@ -2718,6 +2839,8 @@ static void handle_press(int bt) {
                 g_scr = SCR_USB_AUDIO;
             }
         }
+    } else if (g_scr == SCR_HW) {
+        scr_hw_handle_press(bt);
     } else if (g_scr == SCR_NOW) {
         if (bt == BT_START) {
             g_resume_prompt_active = 0;
@@ -3835,6 +3958,18 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     if (rmode != REPEAT_NONE) {
         hx += draw_badge(hx, 19, rmode == REPEAT_ONE ? "单曲" : "循环", COL_BLUE_BG, COL_BLUE) + 8;
     }
+    {
+        EngineAudioInfo ainfo;
+        engine_get_audio_info(&ainfo);
+        if (ainfo.using_usb && ainfo.os_is_dop) {
+            hx += draw_badge(hx, 19, ainfo.os_factor == 128 ? "DoP DSD128" : "DoP DSD64",
+                             COL_PURP_BG, COL_PURP) + 8;
+        } else if (ainfo.using_usb && ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
+            char os_b[32];
+            snprintf(os_b, sizeof(os_b), "%dx %s", ainfo.os_factor, os_algo_meta(ainfo.os_algo)->short_badge);
+            hx += draw_badge(hx, 19, os_b, COL_BADGE, COL_ACCENT) + 8;
+        }
+    }
     (void)hx;
     draw_status_right(st, NULL);
 
@@ -4005,13 +4140,27 @@ static void draw_usb_audio(const PlatformStatus *st) {
         snprintf(line1, sizeof(line1), "当前播放文件: 未在播放");
     }
 
-    const char *fmt_s = ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit PCM" : "16-bit PCM");
+    char fmt_s[40];
+    if (ainfo.using_usb && ainfo.hw_bit_depth > 0) {
+        snprintf(fmt_s, sizeof(fmt_s), "%d-bit PCM%s", ainfo.hw_bit_depth, ainfo.direct_hw ? " (hw)" : "");
+    } else {
+        snprintf(fmt_s, sizeof(fmt_s), "%s",
+                 ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit PCM" : "16-bit PCM"));
+    }
     const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : "已旁路";
     char out_sr_s[24];
     fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
     if (ainfo.using_usb) {
-        snprintf(line2, sizeof(line2), "输出链路: %s · %s %s · EQ: %s",
-                 fmt_s, out_sr_s, g_usb_cfg.native_rate ? "原生直通" : "固定", eq_s);
+        if (ainfo.os_is_dop) {
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s DoP %s · EQ: %s",
+                     fmt_s, out_sr_s, ainfo.os_factor == 128 ? "DSD128" : "DSD64", eq_s);
+        } else if (ainfo.os_algo != OS_ALGO_OFF && ainfo.os_factor > 1) {
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s (%dx %s) · EQ: %s",
+                     fmt_s, out_sr_s, ainfo.os_factor, os_algo_meta(ainfo.os_algo)->short_badge, eq_s);
+        } else {
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s %s · EQ: %s",
+                     fmt_s, out_sr_s, g_usb_cfg.native_rate ? "原生直通" : "固定", eq_s);
+        }
     } else {
         snprintf(line2, sizeof(line2), "输出链路: %s · %s · 内置扬声器", fmt_s, out_sr_s);
     }
@@ -4059,12 +4208,12 @@ static void draw_usb_audio(const PlatformStatus *st) {
         snprintf(vals[0], sizeof(vals[0]), "未接入外部 USB DAC");
     }
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? "开" : "关");
-    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? "32-bit 浮点直通" : "标准 16-bit");
+    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? "32-bit 整数无损直通" : "标准 16-bit");
     snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? "原生自适应直通" : "固定 48 kHz");
-    snprintf(vals[4], sizeof(vals[4]), "%s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
+    snprintf(vals[4], sizeof(vals[4]), "%s  ›", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
     snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? "开启" : "直通关闭 (Bypass)");
-    snprintf(vals[6], sizeof(vals[6]), "%s", ust.active_preset_name[0] ? ust.active_preset_name : "平直原声 (Flat)");
-    snprintf(vals[7], sizeof(vals[7]), "%s", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
+    snprintf(vals[6], sizeof(vals[6]), "%s  ›", ust.active_preset_name[0] ? ust.active_preset_name : "平直原声 (Flat)");
+    snprintf(vals[7], sizeof(vals[7]), "%s  ›", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
 
     int accent_flags[USB_OPT_COUNT] = {
         (ust.daemon_alive && ust.connected),
@@ -4286,8 +4435,8 @@ static void draw_menu_overlay(void) {
     /* Left column items (Audio & Content) */
     char sleep_s[32], sleep_item[64], sleep_act_item[64], dl_item[64];
     format_sleep_status(sleep_s, sizeof(sleep_s), SDL_GetTicks());
-    snprintf(sleep_item, sizeof(sleep_item), "睡眠定时: %s", sleep_s);
-    snprintf(sleep_act_item, sizeof(sleep_act_item), "到时操作: %s", sleep_action_label(g_sleep_action));
+    snprintf(sleep_item, sizeof(sleep_item), "睡眠定时: %s  ›", sleep_s);
+    snprintf(sleep_act_item, sizeof(sleep_act_item), "到时操作: %s  ›", sleep_action_label(g_sleep_action));
     if (g_dl_stats.has_active || g_dl_stats.queued_jobs > 0) {
         snprintf(dl_item, sizeof(dl_item), "下载管理 (进行中 %d)",
                  g_dl_stats.active_jobs + g_dl_stats.queued_jobs);
@@ -4323,57 +4472,33 @@ static void draw_menu_overlay(void) {
         ui_draw_text(F_S, l_items[i], lx + col_w / 2, iy + (46 - fh_s) / 2, col_w - 28, ALIGN_CENTER, tc);
     }
 
-    /* Right column items (System & Hardware) */
-    char eco_item[80], cpu_item[80], uv_item[80], usb_item[96] = "";
-    snprintf(eco_item, sizeof(eco_item), "息屏省电: %s", platform_eco_mode_label(platform_eco_get_mode()));
-    snprintf(cpu_item, sizeof(cpu_item), "亮屏 CPU: %s", platform_cpu_mode_label(platform_cpu_get_mode()));
-    if (!platform_cpu_uv_available()) {
-        snprintf(uv_item, sizeof(uv_item), "CPU 降压: 不可用");
+    /* Right column items (System & Hardware — unified HW/Oversampling + USB quick entry) */
+    char hw_item[96], usb_item[96] = "";
+    if (g_os_algo != OS_ALGO_OFF) {
+        snprintf(hw_item, sizeof(hw_item), "硬件与超采样: %s  ›", os_algo_meta(g_os_algo)->short_badge);
     } else {
-        CpuUvMode uvm = platform_cpu_uv_get_mode();
-        int uv_mv = platform_cpu_uv_applied_mv_x10();
-        int vcpu  = platform_cpu_vcpu_mv_x10();
-        if (uvm == CPU_UV_OFF) {
-            snprintf(uv_item, sizeof(uv_item), "CPU 降压: 关闭 (0mV)");
-        } else if (uv_mv > 0 && vcpu > 0) {
-            char uvs[16], vcs[16];
-            fmt_mv_x10(uv_mv, uvs, sizeof(uvs));
-            fmt_mv_x10(vcpu, vcs, sizeof(vcs));
-            snprintf(uv_item, sizeof(uv_item), "CPU 降压: %s (-%smV·%smV)",
-                     (uvm == CPU_UV_CONSERVATIVE) ? "保守" : "推荐", uvs, vcs);
-        } else {
-            snprintf(uv_item, sizeof(uv_item), "CPU 降压: %s (锁频/息屏生效)",
-                     (uvm == CPU_UV_CONSERVATIVE) ? "保守" : "推荐");
-        }
+        snprintf(hw_item, sizeof(hw_item), "硬件与超采样  ›");
     }
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
     if (show_usb) {
         if (ust.daemon_alive) {
             if (ust.connected && ust.card_name[0]) {
-                snprintf(usb_item, sizeof(usb_item), "USB 音频: %.18s", ust.card_name);
+                snprintf(usb_item, sizeof(usb_item), "USB 音频: %.18s  ›", ust.card_name);
             } else {
-                snprintf(usb_item, sizeof(usb_item), "USB 音频联动: 待接入");
+                snprintf(usb_item, sizeof(usb_item), "USB 音频联动: 待接入  ›");
             }
         } else {
             snprintf(usb_item, sizeof(usb_item), "USB 音频: 未启动 (A启动)");
         }
     }
 
-    const char *r_items[8];
-    int r_accent[8] = { 0 };
-    int r_danger[8] = { 0 };
+    const char *r_items[4];
+    int r_accent[4] = { 0 };
+    int r_danger[4] = { 0 };
     int ri = 0;
-    r_items[ri] = g_keep_awake_cfg ? "防休眠接管: 开" : "防休眠接管: 关";
-    r_accent[ri++] = g_keep_awake_cfg;
-    r_items[ri] = eco_item;
-    r_accent[ri++] = (platform_eco_get_mode() != ECO_MODE_OFF);
-    r_items[ri] = cpu_item;
-    r_accent[ri++] = (platform_cpu_get_mode() != CPU_MODE_DEFAULT);
-    r_items[ri] = uv_item;
-    r_accent[ri++] = (platform_cpu_uv_available() && platform_cpu_uv_get_mode() != CPU_UV_OFF);
-    r_items[ri] = platform_led_get_override() ? "全局灯光: 开" : "全局灯光: 关";
-    r_accent[ri++] = platform_led_get_override();
+    r_items[ri] = hw_item;
+    r_accent[ri++] = (g_os_algo != OS_ALGO_OFF);
     if (show_usb) {
         r_items[ri] = usb_item;
         r_accent[ri++] = (ust.daemon_alive && ust.connected && g_usb_cfg.enabled);
@@ -4391,7 +4516,7 @@ static void draw_menu_overlay(void) {
         ui_draw_text(F_S, r_items[i], rx + col_w / 2, iy + (46 - fh_s) / 2, col_w - 28, ALIGN_CENTER, tc);
     }
 
-    ui_draw_text(F_XS, "上下 选择   L1/R1 切换左右列   左右 / A 调节执行   B 关闭",
+    ui_draw_text(F_XS, "方向键 导航   A 弹窗/执行   L1/R1 快切选项   B 关闭",
                  WIN_W / 2, my + mh - 36, mw - 48, ALIGN_CENTER, COL_DIM);
 }
 
@@ -4430,25 +4555,28 @@ static void draw_qpick_overlay(const EngineSnap *sn) {
 static void draw_modal_overlay(void) {
     ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 165 });
     int mw = 640;
-    int mh = 152 + g_modal_count * 56;
-    if (mh > WIN_H - 60) mh = WIN_H - 60;
+    int step = (g_modal_count >= 9) ? 50 : 56;
+    int btn_h = (g_modal_count >= 9) ? 42 : 46;
+    int mh = 148 + g_modal_count * step;
+    if (mh > WIN_H - 44) mh = WIN_H - 44;
     int mx = (WIN_W - mw) / 2;
     int my = (WIN_H - mh) / 2;
 
     ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
     ui_round_outline(mx, my, mw, mh, 16, 2, COL_ACCENT);
-    ui_draw_text(F_M, g_modal_title, WIN_W / 2, my + 20, mw - 48, ALIGN_CENTER, COL_WHITE);
-    ui_draw_text_wrap_align(F_XS, g_modal_sub, mx + 28, my + 64, mw - 56, 54, ALIGN_CENTER, COL_GRAY);
+    ui_draw_text(F_M, g_modal_title, WIN_W / 2, my + 18, mw - 48, ALIGN_CENTER, COL_WHITE);
+    ui_draw_text_wrap_align(F_XS, g_modal_sub, mx + 28, my + 60, mw - 56, 52, ALIGN_CENTER, COL_GRAY);
 
-    int list_y = my + 126;
+    int list_y = my + 120;
+    int fh_s = ui_font_height(F_S);
     for (int i = 0; i < g_modal_count; i++) {
-        int iy = list_y + i * 56;
+        int iy = list_y + i * step;
         int sel = (i == g_modal_sel);
         SDL_Color bg = sel ? (g_modal_danger[i] ? COL_ERR_BG : COL_CARD_SEL) : COL_CARD;
         SDL_Color bd = g_modal_danger[i] ? COL_ERR : COL_ACCENT;
         SDL_Color fg = g_modal_danger[i] ? (sel ? COL_WHITE : COL_ERR) : (sel ? COL_WHITE : COL_GRAY);
-        draw_card_frame(mx + 28, iy, mw - 56, 46, 10, sel, bg, bd);
-        ui_draw_text(F_S, g_modal_labels[i], WIN_W / 2, iy + 9, mw - 80, ALIGN_CENTER, fg);
+        draw_card_frame(mx + 28, iy, mw - 56, btn_h, 10, sel, bg, bd);
+        ui_draw_text(F_S, g_modal_labels[i], WIN_W / 2, iy + (btn_h - fh_s) / 2, mw - 80, ALIGN_CENTER, fg);
     }
 }
 
@@ -4557,6 +4685,50 @@ static void crash_handler(int sig) {
     _exit(128 + s);
 }
 
+/* ---------------- SCR_HW Host Glue ---------------- */
+static void hw_cb_open_usb_audio(void) {
+    if (!usbaudio_link_app_installed()) {
+        show_toast("未检测到 UsbAudio 应用");
+        return;
+    }
+    if (!usbaudio_link_daemon_alive()) {
+        show_toast("正在启动 UsbAudio 后台服务...");
+        if (usbaudio_link_launch_daemon() != 0) {
+            show_toast("启动 UsbAudio 服务失败");
+            return;
+        }
+        UsbLinkState ust;
+        usbaudio_link_get_state(&ust);
+        if (g_usb_cfg.enabled && ust.connected && ust.card_index >= 1) {
+            apply_usb_audio_route(0);
+        }
+    }
+    g_usb_prev_scr = SCR_HW;
+    g_scr = SCR_USB_AUDIO;
+    g_usb_sel = 0;
+    usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
+    g_ui_dirty = 1;
+}
+
+static void hw_cb_exit_hw(void) {
+    g_scr = (g_hw_prev_scr == SCR_HW || g_hw_prev_scr == SCR_USB_AUDIO || g_hw_prev_scr == SCR_USB_DAC_DETAIL)
+            ? SCR_WORKS : g_hw_prev_scr;
+    g_ui_dirty = 1;
+}
+
+static int hw_cb_get_keep_awake(void) { return g_keep_awake_cfg; }
+static void hw_cb_get_usb_cfg(UsbLinkConfig *out) { if (out) *out = g_usb_cfg; }
+static void hw_cb_get_os_cfg(OsAlgo *a, OsMult *m, int *hr) {
+    if (a) *a = g_os_algo;
+    if (m) *m = g_os_mult;
+    if (hr) *hr = g_os_headroom;
+}
+static void hw_cb_set_os_cfg(OsAlgo a, OsMult m, int hr) {
+    g_os_algo = a;
+    g_os_mult = m;
+    g_os_headroom = hr ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -4598,6 +4770,25 @@ int main(int argc, char **argv) {
     }
 
     usbaudio_link_init();
+    {
+        HwHostCallbacks hw_cb = {
+            .settings_save        = settings_save,
+            .apply_usb_audio_route = apply_usb_audio_route,
+            .show_toast           = show_toast,
+            .open_usb_audio       = hw_cb_open_usb_audio,
+            .open_usb_dac_detail  = open_usb_dac_detail,
+            .exit_hw_screen       = hw_cb_exit_hw,
+            .toggle_keep_awake    = toggle_keep_awake_opt,
+            .get_keep_awake       = hw_cb_get_keep_awake,
+            .set_dim_mode         = set_dim_mode_with_eq,
+            .get_usb_cfg          = hw_cb_get_usb_cfg,
+            .get_os_cfg           = hw_cb_get_os_cfg,
+            .set_os_cfg           = hw_cb_set_os_cfg,
+            .draw_status_right    = draw_status_right,
+            .draw_footer          = draw_footer
+        };
+        scr_hw_init(&hw_cb);
+    }
     if (usbaudio_link_daemon_alive() && g_usb_cfg.enabled) {
         UsbLinkState ust;
         usbaudio_link_get_state(&ust);
@@ -4677,6 +4868,7 @@ int main(int argc, char **argv) {
             if (platform_is_dim_mode()) set_dim_mode_with_eq(0);
             g_menu_open = 0;
             g_qpick_open = 0;
+            opt_popup_close();
             open_confirm_modal("确认关机",
                                "长按电源键触发关机。确认后将保存当前续播进度并安全关闭设备。",
                                NULL, -1, 0, "保存进度并关机", ACT_CONFIRM_POWEROFF);
@@ -5000,7 +5192,7 @@ int main(int argc, char **argv) {
 
         /* Smooth animations: VU bars & audio-reactive cover glow (~20Hz normal, ~8Hz dim) & marquee (~30Hz) */
         static Uint32 last_anim_ms = 0;
-        if (!g_menu_open && !g_modal_open && !g_qpick_open) {
+        if (!g_menu_open && !g_modal_open && !g_qpick_open && !opt_popup_is_open()) {
             if (g_scr == SCR_NOW && is_playing) {
                 Uint32 anim_step = low_power_dim ? 120u : 50u;
                 if ((now - last_anim_ms) >= anim_step) {
@@ -5026,11 +5218,13 @@ int main(int argc, char **argv) {
             else if (g_scr == SCR_DL_QUEUE)       draw_dl_queue(&pst);
             else if (g_scr == SCR_USB_AUDIO)      draw_usb_audio(&pst);
             else if (g_scr == SCR_USB_DAC_DETAIL) draw_usb_dac_detail(&pst);
+            else if (g_scr == SCR_HW)             scr_hw_draw(&pst);
             else                                  draw_now(&pst, &sn);
 
             if (g_menu_open) draw_menu_overlay();
             if (g_modal_open) draw_modal_overlay();
             if (g_qpick_open) draw_qpick_overlay(&sn);
+            if (opt_popup_is_open()) opt_popup_draw();
             draw_toast_overlay();
 
             SDL_RenderPresent(ren);

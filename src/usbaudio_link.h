@@ -14,6 +14,10 @@ extern "C" {
 #define USBLINK_CUSTOM_N      4
 #define USBLINK_MAX_PRESETS   (USBLINK_BUILTIN_N + USBLINK_CUSTOM_N)
 
+#define USBLINK_FMT_S16       (1u << 0)
+#define USBLINK_FMT_S24       (1u << 1)
+#define USBLINK_FMT_S32       (1u << 2)
+
 typedef enum {
     USB_HOTPLUG_NONE = 0,
     USB_HOTPLUG_CONNECTED,
@@ -63,6 +67,7 @@ typedef struct {
     char   appdir[256];
     int    supported_rates[USBLINK_MAX_RATES];
     int    num_supported_rates;
+    unsigned int dac_fmt_mask; /* USBLINK_FMT_S16 | S24 | S32 */
 
     /* USB DAC HID button capture state */
     int    hid_connected;

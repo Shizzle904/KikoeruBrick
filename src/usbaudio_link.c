@@ -300,8 +300,10 @@ static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
     if (*count < max_rates) rates[(*count)++] = r;
 }
 
-static void parse_stream0_rates(int card_idx, int *rates, int *out_count, int max_rates) {
-    *out_count = 0;
+static void parse_stream0_caps(int card_idx, int *rates, int *out_count, int max_rates,
+                               unsigned int *out_fmt_mask, int parse_rates) {
+    if (out_fmt_mask) *out_fmt_mask = 0u;
+    if (parse_rates && out_count) *out_count = 0;
     if (card_idx < 1) return;
     char path[64];
     snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card_idx);
@@ -314,13 +316,29 @@ static void parse_stream0_rates(int card_idx, int *rates, int *out_count, int ma
         if (strncmp(line, "Playback:", 9) == 0) { in_playback = 1; continue; }
         if (strncmp(line, "Capture:", 8) == 0)  { in_playback = 0; continue; }
         if (!in_playback) continue;
+
+        char *fp_fmt = strstr(line, "Format:");
+        if (fp_fmt && out_fmt_mask) {
+            if (strstr(fp_fmt, "S32") || strstr(fp_fmt, "FLOAT")) *out_fmt_mask |= USBLINK_FMT_S32;
+            if (strstr(fp_fmt, "S24")) *out_fmt_mask |= USBLINK_FMT_S24;
+            if (strstr(fp_fmt, "S16")) *out_fmt_mask |= USBLINK_FMT_S16;
+        }
+        char *fp_bits = strstr(line, "Bits:");
+        if (fp_bits && out_fmt_mask) {
+            int b = atoi(fp_bits + 5);
+            if (b >= 32) *out_fmt_mask |= USBLINK_FMT_S32;
+            else if (b >= 24) *out_fmt_mask |= USBLINK_FMT_S24;
+            else if (b >= 16) *out_fmt_mask |= USBLINK_FMT_S16;
+        }
+
+        if (!parse_rates || !rates || !out_count) continue;
         char *p = strstr(line, "Rates:");
         if (!p) continue;
         p += 6;
         if (strstr(p, "continuous")) {
             long lo = 0, hi = 0;
             if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
-                static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000 };
+                static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 };
                 for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
                     if (std_rates[i] >= lo && std_rates[i] <= hi) {
                         add_unique_rate(rates, out_count, max_rates, std_rates[i]);
@@ -340,12 +358,14 @@ static void parse_stream0_rates(int card_idx, int *rates, int *out_count, int ma
         }
     }
     fclose(fp);
-    for (int i = 0; i < *out_count; i++) {
-        for (int j = i + 1; j < *out_count; j++) {
-            if (rates[j] < rates[i]) {
-                int tmp = rates[i];
-                rates[i] = rates[j];
-                rates[j] = tmp;
+    if (parse_rates && rates && out_count) {
+        for (int i = 0; i < *out_count; i++) {
+            for (int j = i + 1; j < *out_count; j++) {
+                if (rates[j] < rates[i]) {
+                    int tmp = rates[i];
+                    rates[i] = rates[j];
+                    rates[j] = tmp;
+                }
             }
         }
     }
@@ -630,9 +650,11 @@ static void parse_state_json_if_changed(int force) {
     }
     cJSON_Delete(root);
 
-    if (g_state.connected && g_state.card_index >= 1 && g_state.num_supported_rates == 0) {
-        parse_stream0_rates(g_state.card_index, g_state.supported_rates,
-                            &g_state.num_supported_rates, USBLINK_MAX_RATES);
+    g_state.dac_fmt_mask = 0u;
+    if (g_state.connected && g_state.card_index >= 1) {
+        parse_stream0_caps(g_state.card_index, g_state.supported_rates,
+                           &g_state.num_supported_rates, USBLINK_MAX_RATES,
+                           &g_state.dac_fmt_mask, g_state.num_supported_rates == 0);
     }
 }
 
@@ -687,6 +709,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
         g_state.card_index = -1;
         g_state.card_name[0] = '\0';
         g_state.num_supported_rates = 0;
+        g_state.dac_fmt_mask = 0u;
         if (!g_state.app_installed) {
             if (detect_installed_appdir(g_state.appdir, sizeof(g_state.appdir))) {
                 g_state.app_installed = 1;

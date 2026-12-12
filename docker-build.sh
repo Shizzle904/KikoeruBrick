@@ -9,6 +9,7 @@ BUILD_RC=1
 TEST_RC=-1
 ARCH_INFO=""
 NEEDED_INFO=""
+GLIBC_INFO=""
 
 finish() {
   local rc=$?
@@ -20,7 +21,8 @@ finish() {
   "exit_code": $BUILD_RC,
   "test_api_rc": $TEST_RC,
   "arch": "$(printf '%s' "$ARCH_INFO" | tr '"' "'")",
-  "needed": "$(printf '%s' "$NEEDED_INFO" | tr '\n' ' ' | tr '"' "'")"
+  "needed": "$(printf '%s' "$NEEDED_INFO" | tr '\n' ' ' | tr '"' "'")",
+  "glibc": "$(printf '%s' "$GLIBC_INFO" | tr '\n' ' ' | tr '"' "'")"
 }
 EOF
 }
@@ -28,11 +30,75 @@ trap finish EXIT
 
 CROSS_COMPILE="${CROSS_COMPILE:-$(ls /opt/*/bin/*-gcc 2>/dev/null | head -n1 | sed 's/gcc$//')}"
 [ -n "$CROSS_COMPILE" ] || { echo "ERROR: No aarch64 cross compiler found in /opt"; exit 1; }
-CC="${CROSS_COMPILE}gcc"
-READELF="${CROSS_COMPILE}readelf"
+CC="$(command -v "${CROSS_COMPILE}gcc")"
+CXX="$(command -v "${CROSS_COMPILE}g++")"
+AR="$(command -v "${CROSS_COMPILE}ar")"
+RANLIB="$(command -v "${CROSS_COMPILE}ranlib")"
+READELF="$(command -v "${CROSS_COMPILE}readelf")"
 SYSROOT="$($CC -print-sysroot)"
-echo "Using CC=$CC"
+echo "Using CC=$CC / CXX=$CXX"
 echo "Using SYSROOT=$SYSROOT"
+
+DEPS=/work/build/deps
+PREFIX="$DEPS/install"
+mkdir -p "$PREFIX/include" "$PREFIX/lib"
+
+fetch() {
+  local out="$1"; shift
+  [ -s "$out" ] && return 0
+  for u in "$@"; do
+    echo "Downloading $u"
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fL --retry 3 --connect-timeout 20 -o "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q -O "$out.part" "$u" && [ -s "$out.part" ]; then mv "$out.part" "$out"; return 0; fi
+    fi
+  done
+  echo "!! Could not download $out"; return 1
+}
+unpack() {
+  rm -rf "$2"; mkdir -p "$2"; tar xf "$1" -C "$2" --strip-components=1
+}
+
+# ---- libsoxr 0.1.3 (static aarch64) ----
+if [ ! -f "$PREFIX/lib/libsoxr.a" ]; then
+  if ! command -v cmake >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    echo "Installing cmake for libsoxr build..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake >/dev/null
+  fi
+  cd "$DEPS"
+  fetch soxr-0.1.3.tar.gz \
+        https://github.com/chirlu/soxr/archive/refs/tags/0.1.3.tar.gz \
+        https://sourceforge.net/projects/soxr/files/soxr-0.1.3-Source.tar.xz/download
+  unpack soxr-0.1.3.tar.gz soxr-0.1.3
+  sed -i 's/cmake_minimum_required([^)]*)/cmake_minimum_required(VERSION 3.5)/' soxr-0.1.3/CMakeLists.txt || true
+  rm -rf soxr-build-arm && mkdir -p soxr-build-arm
+  (cd soxr-build-arm && cmake ../soxr-0.1.3 \
+     -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+     -DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
+     -DCMAKE_C_FLAGS="-O2 -fPIC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+     -DBUILD_SHARED_LIBS=OFF -DWITH_OPENMP=OFF -DWITH_LSR_BINDINGS=OFF \
+     -DWITH_AVFFT=OFF -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF \
+     -DWITH_CR32=ON -DWITH_CR64=ON -DWITH_CR32S=OFF -DWITH_CR64S=OFF \
+   && make -j"$(nproc)" && make install)
+  cd /work
+fi
+
+# ---- r8brain-free-src (header-only + PFFFT-Double NEON static lib) ----
+if [ ! -f "$PREFIX/lib/libr8brain.a" ]; then
+  cd "$DEPS"
+  fetch r8brain-free-src.tar.gz \
+        https://github.com/avaneev/r8brain-free-src/archive/refs/heads/master.tar.gz
+  unpack r8brain-free-src.tar.gz r8brain-free-src
+  rm -rf "$PREFIX/include/r8brain"
+  mkdir -p "$PREFIX/include/r8brain"
+  cp -a r8brain-free-src/*.h r8brain-free-src/*.inc r8brain-free-src/fft "$PREFIX/include/r8brain/"
+  "$CC" -O2 -DNDEBUG -fPIC -Ir8brain-free-src/fft \
+    -c r8brain-free-src/fft/pffft_double.c -o r8brain-free-src/pffft_double_arm.o
+  "$AR" rcs "$PREFIX/lib/libr8brain.a" r8brain-free-src/pffft_double_arm.o
+  "$RANLIB" "$PREFIX/lib/libr8brain.a"
+  cd /work
+fi
 
 EXTRA_CFLAGS=""
 LDFLAGS=""
@@ -45,7 +111,8 @@ if [ ! -f "$SYSROOT/usr/include/SDL2/SDL_ttf.h" ]; then
 fi
 
 make clean
-make CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" EXTRA_CFLAGS="$EXTRA_CFLAGS" LDFLAGS="$LDFLAGS" kikoeru
+make -j"$(nproc)" CROSS_COMPILE="$CROSS_COMPILE" SYSROOT="$SYSROOT" PREFIX="$PREFIX" \
+     EXTRA_CFLAGS="$EXTRA_CFLAGS" LDFLAGS="$LDFLAGS" kikoeru
 BUILD_RC=0
 
 echo "=== Binary inspection ==="
@@ -54,7 +121,8 @@ echo "file kikoeru: $ARCH_INFO"
 NEEDED_INFO="$($READELF -d kikoeru 2>/dev/null | grep NEEDED || true)"
 echo "$NEEDED_INFO"
 echo "=== Max GLIBC symbol versions ==="
-$READELF -V kikoeru 2>/dev/null | grep -E 'GLIBC_[0-9]+\.[0-9]+' | sort -u || true
+GLIBC_INFO="$($READELF -V kikoeru 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV || true)"
+echo "$GLIBC_INFO"
 
 echo "=== Packaging dist/Kikoeru ==="
 rm -rf /work/dist/Kikoeru
