@@ -101,6 +101,7 @@ static int           g_usb_sel = 0;
 static UsbDacDetail  g_dac_detail;
 static int           g_dac_detail_scroll = 0;
 static int           g_dim_eq_applied = 0;
+static int           g_dim_eq_saved_is_builtin = 0;
 static char          g_dim_eq_saved_id[32] = "";
 static OsOutMode     g_os_out_mode = OS_OUT_OFF;
 static OsFilter      g_os_filter = OS_FLT_SOXR_LIN;
@@ -115,7 +116,10 @@ static void apply_usb_audio_route(int force_pause) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
     if (ust.daemon_alive && g_usb_cfg.enabled && ust.connected && ust.card_index >= 0) {
+        /* Priority 1: External USB DAC exclusive direct (PCM up to 384 kHz + Native DSD / DoP) */
+        ecfg.out_route = ENGINE_ROUTE_USB;
         ecfg.use_usb = 1;
+        ecfg.allow_dsd = 1;
         ecfg.card_index = ust.card_index;
         ecfg.hi_res_32bit = g_usb_cfg.hi_res_32bit ? 1 : 0;
         ecfg.native_rate = g_usb_cfg.native_rate ? 1 : 0;
@@ -138,17 +142,43 @@ static void apply_usb_audio_route(int force_pause) {
         if (want_dop) {
             if (g_dop_saved_eq < 0 && ust.eq_enabled) {
                 g_dop_saved_eq = 1;
-                usbaudio_link_set_eq_enabled(0);
+                usbaudio_link_set_eq_enabled_for(0, 0);
             }
         } else if (g_dop_saved_eq >= 0) {
             int restore = g_dop_saved_eq;
             g_dop_saved_eq = -1;
-            if (restore) usbaudio_link_set_eq_enabled(1);
+            if (restore) usbaudio_link_set_eq_enabled_for(0, 1);
         }
+    } else if (ust.builtin_card_index >= 0) {
+        /* Priority 2: Built-in audiocodec exclusive 24-bit lossless direct (Route A, PCM only) */
+        if (g_dop_saved_eq >= 0) {
+            int restore = g_dop_saved_eq;
+            g_dop_saved_eq = -1;
+            if (restore && ust.daemon_alive) usbaudio_link_set_eq_enabled_for(0, 1);
+        }
+        ecfg.out_route = ENGINE_ROUTE_BUILTIN_DIRECT;
+        ecfg.use_usb = 0;
+        ecfg.allow_dsd = 0;
+        ecfg.card_index = ust.builtin_card_index;
+        ecfg.hi_res_32bit = g_usb_cfg.hi_res_32bit ? 1 : 0;
+        ecfg.native_rate = g_usb_cfg.native_rate ? 1 : 0;
+        ecfg.num_supported_rates = ust.num_builtin_rates;
+        if (ecfg.num_supported_rates > 16) ecfg.num_supported_rates = 16;
+        for (int i = 0; i < ecfg.num_supported_rates; i++) {
+            ecfg.supported_rates[i] = ust.builtin_rates[i];
+        }
+        ecfg.dac_fmt_mask = ust.builtin_fmt_mask ? ust.builtin_fmt_mask : (ENGINE_DAC_FMT_S16 | ENGINE_DAC_FMT_S24);
+        ecfg.max_native_dsd_osr = 0;
+        ecfg.sw_vol_fallback = 0;
+        ecfg.oversample_out_mode = g_os_out_mode;
+        ecfg.oversample_filter = g_os_filter;
+        ecfg.oversample_mult = g_os_mult;
+        ecfg.oversample_dsd_mode = OS_DSD_MODE_NATIVE;
+        ecfg.oversample_headroom = g_os_headroom;
     } else if (g_dop_saved_eq >= 0) {
         int restore = g_dop_saved_eq;
         g_dop_saved_eq = -1;
-        if (restore && ust.daemon_alive) usbaudio_link_set_eq_enabled(1);
+        if (restore && ust.daemon_alive) usbaudio_link_set_eq_enabled_for(0, 1);
     }
     engine_reconfigure_audio(&ecfg, force_pause);
 }
@@ -162,8 +192,11 @@ static void set_dim_mode_with_eq(int on) {
             if (target_id) {
                 UsbLinkState ust;
                 usbaudio_link_get_state(&ust);
-                snprintf(g_dim_eq_saved_id, sizeof(g_dim_eq_saved_id), "%s", ust.active_preset_id);
-                if (usbaudio_link_select_preset_by_id(target_id) == 0) {
+                int is_bi = !(g_usb_cfg.enabled && ust.connected);
+                g_dim_eq_saved_is_builtin = is_bi;
+                snprintf(g_dim_eq_saved_id, sizeof(g_dim_eq_saved_id), "%s",
+                         is_bi ? ust.builtin_active_preset_id : ust.active_preset_id);
+                if (usbaudio_link_select_preset_by_id_for(is_bi, target_id) == 0) {
                     g_dim_eq_applied = 1;
                 }
             }
@@ -172,7 +205,7 @@ static void set_dim_mode_with_eq(int on) {
         if (g_dim_eq_applied) {
             g_dim_eq_applied = 0;
             if (usbaudio_link_daemon_alive() && g_dim_eq_saved_id[0]) {
-                usbaudio_link_select_preset_by_id(g_dim_eq_saved_id);
+                usbaudio_link_select_preset_by_id_for(g_dim_eq_saved_is_builtin, g_dim_eq_saved_id);
             }
             g_dim_eq_saved_id[0] = '\0';
         }
@@ -1722,10 +1755,14 @@ static void open_now_quick_modal(int keep_sel) {
     if (usbaudio_link_is_eq_ready(&g_usb_cfg)) {
         UsbLinkState ust;
         usbaudio_link_get_state(&ust);
-        if (ust.eq_enabled) {
-            snprintf(lbl, sizeof(lbl), "USB EQ: %s  ›", ust.active_preset_name);
+        int is_bi = !(g_usb_cfg.enabled && ust.connected);
+        int eq_on = is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+        const char *pnm = is_bi ? ust.builtin_active_preset_name : ust.active_preset_name;
+        const char *tag = is_bi ? "内置 EQ" : "USB EQ";
+        if (eq_on) {
+            snprintf(lbl, sizeof(lbl), "%s: %s  ›", tag, pnm[0] ? pnm : "已开启");
         } else {
-            snprintf(lbl, sizeof(lbl), "USB EQ: 已旁路  ›");
+            snprintf(lbl, sizeof(lbl), "%s: 已旁路  ›", tag);
         }
         modal_add(lbl, ACT_NOW_USB_EQ, 0);
     }
@@ -1961,6 +1998,7 @@ static void execute_modal_action(ModalAction act) {
         g_modal_open = 1;
         UsbLinkState ust;
         usbaudio_link_get_state(&ust);
+        int is_bi = !(g_usb_cfg.enabled && ust.connected);
         int n = usbaudio_link_preset_count();
         const char *opts[OPT_POPUP_MAX];
         int cnt = 0;
@@ -1968,9 +2006,11 @@ static void execute_modal_action(ModalAction act) {
         for (int i = 0; i < n && cnt < OPT_POPUP_MAX; i++) {
             opts[cnt++] = usbaudio_link_preset_name(i);
         }
-        int cur = ust.eq_enabled ? (ust.active_preset_idx + 1) : 0;
+        int eq_on = is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+        int cur_idx = is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx;
+        int cur = eq_on ? (cur_idx + 1) : 0;
         if (cur >= cnt) cur = 0;
-        opt_popup_open(POP_NOW_USB_EQ, "USB 全局 EQ 预设", opts, cnt, cur);
+        opt_popup_open(POP_NOW_USB_EQ, is_bi ? "内置声卡独立 EQ 预设" : "USB DAC 独立 EQ 预设", opts, cnt, cur);
         break;
     }
     case ACT_NOW_HW_OS:
@@ -2122,19 +2162,27 @@ static void handle_opt_popup_result(int tag, int picked) {
         }
         if (g_modal_open) open_now_quick_modal(1);
         break;
-    case POP_NOW_USB_EQ:
+    case POP_NOW_USB_EQ: {
+        UsbLinkState ust;
+        usbaudio_link_get_state(&ust);
+        int is_bi = !(g_usb_cfg.enabled && ust.connected);
+        const char *tag = is_bi ? "内置 EQ" : "USB EQ";
         if (picked == 0) {
-            if (usbaudio_link_set_eq_enabled(0) == 0) show_toast("USB 全局 EQ 已旁路");
+            if (usbaudio_link_set_eq_enabled_for(is_bi, 0) == 0) {
+                snprintf(msg, sizeof(msg), "%s 已旁路", tag);
+                show_toast(msg);
+            }
         } else {
             int pidx = picked - 1;
-            usbaudio_link_set_eq_enabled(1);
-            if (usbaudio_link_select_preset(pidx) == 0) {
-                snprintf(msg, sizeof(msg), "USB EQ: %s", usbaudio_link_preset_name(pidx));
+            usbaudio_link_set_eq_enabled_for(is_bi, 1);
+            if (usbaudio_link_select_preset_for(is_bi, pidx) == 0) {
+                snprintf(msg, sizeof(msg), "%s: %s", tag, usbaudio_link_preset_name(pidx));
                 show_toast(msg);
             }
         }
         if (g_modal_open) open_now_quick_modal(1);
         break;
+    }
     case POP_LOCAL_SORT:
         if (picked >= 0 && picked < 3) {
             g_local_sort = picked;
@@ -2157,8 +2205,11 @@ static void handle_opt_popup_result(int tag, int picked) {
         break;
     case POP_USB_EQ_PRESET:
         if (picked >= 0 && picked < usbaudio_link_preset_count()) {
-            if (usbaudio_link_select_preset(picked) == 0) {
-                snprintf(msg, sizeof(msg), "EQ 预设: %s", usbaudio_link_preset_name(picked));
+            UsbLinkState ust;
+            usbaudio_link_get_state(&ust);
+            int is_bi = !(g_usb_cfg.enabled && ust.connected);
+            if (usbaudio_link_select_preset_for(is_bi, picked) == 0) {
+                snprintf(msg, sizeof(msg), "%s 预设: %s", is_bi ? "内置 EQ" : "USB EQ", usbaudio_link_preset_name(picked));
                 show_toast(msg);
             }
         }
@@ -2192,7 +2243,7 @@ static void toggle_keep_awake_opt(void) {
 static void open_usb_dac_detail(void) {
     usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
     if (usbaudio_link_get_dac_detail(&g_dac_detail) != 0) {
-        show_toast("当前未接入外部 USB DAC");
+        show_toast("无法读取声卡硬件详情");
         return;
     }
     if (g_scr != SCR_USB_DAC_DETAIL) g_dac_detail_prev_scr = g_scr;
@@ -2204,27 +2255,28 @@ static void open_usb_dac_detail(void) {
 static void step_usb_audio_option(int opt, int d) {
     UsbLinkState ust;
     usbaudio_link_get_state(&ust);
+    int is_bi = !(g_usb_cfg.enabled && ust.connected);
     char msg[96];
     switch (opt) {
-    case 0: /* USB DAC 硬件详情 */
+    case 0: /* 声卡 / USB DAC 硬件详情 */
         open_usb_dac_detail();
         break;
     case 1: /* 启用 USB 音频联动 */
         g_usb_cfg.enabled = !g_usb_cfg.enabled;
         settings_save();
         apply_usb_audio_route(0);
-        show_toast(g_usb_cfg.enabled ? "USB 音频联动已开启" : "USB 音频联动已关闭 (回退 48kHz S16)");
+        show_toast(g_usb_cfg.enabled ? "USB 音频联动已开启" : "USB 音频联动已关闭 (使用内置声卡直通)");
         break;
     case 2: /* 高位深音频管线 */
         g_usb_cfg.hi_res_32bit = !g_usb_cfg.hi_res_32bit;
         settings_save();
-        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
-        show_toast(g_usb_cfg.hi_res_32bit ? "高位深管线: 32-bit 整数无损直通" : "高位深管线: 标准 16-bit");
+        apply_usb_audio_route(0);
+        show_toast(g_usb_cfg.hi_res_32bit ? "高位深管线: 32/24-bit 整数无损直通" : "高位深管线: 标准 16-bit");
         break;
-    case 3: /* USB 采样率策略 */
+    case 3: /* 采样率策略 */
         g_usb_cfg.native_rate = !g_usb_cfg.native_rate;
         settings_save();
-        if (g_usb_cfg.enabled && ust.connected) apply_usb_audio_route(0);
+        apply_usb_audio_route(0);
         show_toast(g_usb_cfg.native_rate ? "采样率策略: 原生自适应直通" : "采样率策略: 固定 48 kHz");
         break;
     case 4: /* 热插拔自动响应 */
@@ -2233,17 +2285,22 @@ static void step_usb_audio_option(int opt, int d) {
         snprintf(msg, sizeof(msg), "热插拔响应: %s", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
         show_toast(msg);
         break;
-    case 5: /* 当前 USB EQ 开关 */
-        if (usbaudio_link_set_eq_enabled(!ust.eq_enabled) == 0) {
-            show_toast(!ust.eq_enabled ? "USB 全局 EQ 已开启" : "USB 全局 EQ 已旁路");
+    case 5: { /* 当前设备 EQ 开关 (USB / 内置独立) */
+        int cur_on = is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+        if (usbaudio_link_set_eq_enabled_for(is_bi, !cur_on) == 0) {
+            snprintf(msg, sizeof(msg), "%s %s", is_bi ? "内置全局 EQ" : "USB 全局 EQ",
+                     !cur_on ? "已开启" : "已旁路");
+            show_toast(msg);
         }
         break;
-    case 6: { /* 当前 EQ 预设 */
+    }
+    case 6: { /* 当前设备 EQ 预设 (USB / 内置独立) */
         int n = usbaudio_link_preset_count();
         if (n > 0) {
-            int next = (ust.active_preset_idx + d + n) % n;
-            if (usbaudio_link_select_preset(next) == 0) {
-                snprintf(msg, sizeof(msg), "EQ 预设: %s", usbaudio_link_preset_name(next));
+            int cur_idx = is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx;
+            int next = (cur_idx + d + n) % n;
+            if (usbaudio_link_select_preset_for(is_bi, next) == 0) {
+                snprintf(msg, sizeof(msg), "%s 预设: %s", is_bi ? "内置 EQ" : "USB EQ", usbaudio_link_preset_name(next));
                 show_toast(msg);
             }
         }
@@ -2307,11 +2364,14 @@ static void handle_dir(int bt) {
                     if (n > 0) {
                         UsbLinkState ust;
                         usbaudio_link_get_state(&ust);
-                        int next = (ust.active_preset_idx + d + n) % n;
-                        if (!ust.eq_enabled) usbaudio_link_set_eq_enabled(1);
-                        if (usbaudio_link_select_preset(next) == 0) {
+                        int is_bi = !(g_usb_cfg.enabled && ust.connected);
+                        int cur_on = is_bi ? ust.builtin_eq_enabled : ust.eq_enabled;
+                        int cur_idx = is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx;
+                        int next = (cur_idx + d + n) % n;
+                        if (!cur_on) usbaudio_link_set_eq_enabled_for(is_bi, 1);
+                        if (usbaudio_link_select_preset_for(is_bi, next) == 0) {
                             char msg[96];
-                            snprintf(msg, sizeof(msg), "USB EQ: %s", usbaudio_link_preset_name(next));
+                            snprintf(msg, sizeof(msg), "%s: %s", is_bi ? "内置 EQ" : "USB EQ", usbaudio_link_preset_name(next));
                             show_toast(msg);
                         }
                     }
@@ -2832,12 +2892,14 @@ static void handle_press(int bt) {
             } else if (g_usb_sel == 6) {
                 UsbLinkState ust;
                 usbaudio_link_get_state(&ust);
+                int is_bi = !(g_usb_cfg.enabled && ust.connected);
                 int n = usbaudio_link_preset_count();
                 if (n > 0) {
                     const char *opts[OPT_POPUP_MAX];
                     int cnt = n < OPT_POPUP_MAX ? n : OPT_POPUP_MAX;
                     for (int i = 0; i < cnt; i++) opts[i] = usbaudio_link_preset_name(i);
-                    opt_popup_open(POP_USB_EQ_PRESET, "当前 USB EQ 预设", opts, cnt, ust.active_preset_idx);
+                    opt_popup_open(POP_USB_EQ_PRESET, is_bi ? "当前内置 EQ 预设" : "当前 USB EQ 预设",
+                                   opts, cnt, is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx);
                 }
             } else if (g_usb_sel == 7) {
                 const char *opts[USB_DIM_EQ_COUNT];
@@ -2853,9 +2915,9 @@ static void handle_press(int bt) {
         } else if (bt == BT_A) {
             usbaudio_link_poll(SDL_GetTicks(), 0, 1, NULL);
             if (usbaudio_link_get_dac_detail(&g_dac_detail) == 0) {
-                show_toast("已刷新 USB DAC 硬件参数");
+                show_toast("已刷新声卡硬件参数");
             } else {
-                show_toast("USB DAC 已断开");
+                show_toast("无法读取声卡硬件参数");
                 g_scr = SCR_USB_AUDIO;
             }
         }
@@ -2997,7 +3059,7 @@ static void draw_status_right(const PlatformStatus *st, const char *extra) {
     draw_wifi_icon(rx, icon_y, st->wifi_up);
     rx -= gap;
 
-    /* 4. External USB DAC highlighted pill across all screens */
+    /* 4. External USB DAC or 3.5mm Headphone highlighted pill across all screens */
     if (usbaudio_link_daemon_alive()) {
         UsbLinkState ust_bar;
         usbaudio_link_get_state(&ust_bar);
@@ -3011,6 +3073,15 @@ static void draw_status_right(const PlatformStatus *st, const char *extra) {
             ui_fill_round(rx, pill_y, dw, pill_h, 6, dbg);
             ui_round_outline(rx, pill_y, dw, pill_h, 6, 1, dfg);
             ui_draw_text(F_XS, dac_lbl, rx + dw / 2, pill_y + (pill_h - fh) / 2, dw - 4, ALIGN_CENTER, dfg);
+            rx -= gap;
+        } else if (ust_bar.hp_plugged) {
+            const char *hp_lbl = "3.5mm";
+            int dw = ui_text_width(F_XS, hp_lbl) + 16;
+            if (dw < 56) dw = 56;
+            rx -= dw;
+            ui_fill_round(rx, pill_y, dw, pill_h, 6, COL_BLUE_BG);
+            ui_round_outline(rx, pill_y, dw, pill_h, 6, 1, COL_BLUE);
+            ui_draw_text(F_XS, hp_lbl, rx + dw / 2, pill_y + (pill_h - fh) / 2, dw - 4, ALIGN_CENTER, COL_BLUE);
             rx -= gap;
         }
     }
@@ -3944,6 +4015,8 @@ static void draw_vu_bars(int cx, int cy, float vu_l, float vu_r, SDL_Color col, 
     }
 }
 
+static void fmt_rate_khz(int rate, char *buf, size_t sz);
+
 static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     if (platform_is_dim_mode()) {
         draw_now_dim(st, sn);
@@ -3981,6 +4054,8 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     {
         EngineAudioInfo ainfo;
         engine_get_audio_info(&ainfo);
+        UsbLinkState ust_h;
+        usbaudio_link_get_state(&ust_h);
         if (ainfo.using_usb && ainfo.os_is_native_dsd) {
             char cb[48], dsd_lbl[64];
             os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
@@ -3991,10 +4066,22 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
             os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
             snprintf(dop_lbl, sizeof(dop_lbl), "DoP %s", cb);
             hx += draw_badge(hx, 19, dop_lbl, COL_PURP_BG, COL_PURP) + 8;
-        } else if (ainfo.using_usb && ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+        } else if (ainfo.out_route != ENGINE_ROUTE_DMIX && ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
             char os_b[48];
-            snprintf(os_b, sizeof(os_b), "%dx %s", ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge);
+            int cross_44_48 = (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT &&
+                               ainfo.src_sample_rate > 0 && (ainfo.src_sample_rate % 44100) == 0 &&
+                               (ainfo.sample_rate % 48000) == 0);
+            if (cross_44_48) snprintf(os_b, sizeof(os_b), "48k\xC3\x97%d %s", ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge);
+            else snprintf(os_b, sizeof(os_b), "%dx %s", ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge);
             hx += draw_badge(hx, 19, os_b, COL_BADGE, COL_ACCENT) + 8;
+        } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+            hx += draw_badge(hx, 19, ainfo.hw_bit_depth == 24 ? "内置 24-bit" : "内置直通", COL_BLUE_BG, COL_BLUE) + 8;
+        }
+        int eq_on_h = (ainfo.out_route == ENGINE_ROUTE_USB)
+                      ? (ust_h.daemon_alive && ust_h.eq_enabled)
+                      : (ust_h.daemon_alive && ust_h.builtin_eq_enabled);
+        if (eq_on_h && hx < 640) {
+            hx += draw_badge(hx, 19, (ainfo.out_route == ENGINE_ROUTE_USB) ? "USB EQ" : "内置 EQ", COL_BLUE_BG, COL_BLUE) + 8;
         }
     }
     (void)hx;
@@ -4034,15 +4121,65 @@ static void draw_now(const PlatformStatus *st, const EngineSnap *sn) {
     ui_draw_text(F_XS, meta, rx, 266, rw, ALIGN_LEFT, COL_GRAY);
 
     if (sn->error[0]) {
-        ui_draw_text(F_XS, sn->error, rx, 302, rw, ALIGN_LEFT, COL_ERR);
+        ui_draw_text(F_XS, sn->error, rx, 296, rw, ALIGN_LEFT, COL_ERR);
     } else if (sn->buffering) {
-        ui_draw_text(F_XS, "正在缓冲音频流...", rx, 302, rw, ALIGN_LEFT, accent);
+        ui_draw_text(F_XS, "正在缓冲音频流...", rx, 296, rw, ALIGN_LEFT, accent);
     } else if (sn->ended) {
-        ui_draw_text(F_XS, "播放结束", rx, 302, rw, ALIGN_LEFT, COL_GRAY);
-    } else if (g_lrc_offset_ms != 0) {
-        char off_s[48];
-        snprintf(off_s, sizeof(off_s), "字幕偏移 %+.1fs", (double)g_lrc_offset_ms / 1000.0);
-        ui_draw_text(F_XS, off_s, rx, 302, rw, ALIGN_LEFT, COL_DIM);
+        ui_draw_text(F_XS, "播放结束", rx, 296, rw, ALIGN_LEFT, COL_GRAY);
+    } else {
+        /* Dynamic 2-line audio chain + playing file details (zero ellipsis truncation) */
+        EngineAudioInfo ainfo;
+        engine_get_audio_info(&ainfo);
+        UsbLinkState ust_n;
+        usbaudio_link_get_state(&ust_n);
+        if (ainfo.playing_valid) {
+            char out_sr[24], chain_s[160], file_s[160];
+            fmt_rate_khz(ainfo.sample_rate, out_sr, sizeof(out_sr));
+            const char *route_s = (ainfo.out_route == ENGINE_ROUTE_USB)
+                                  ? (ainfo.direct_hw ? "USB DAC hw" : "USB DAC")
+                                  : (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT
+                                     ? (ust_n.hp_plugged ? "内置 3.5mm 直通" : "内置扬声器直通")
+                                     : "系统混音");
+            if (ainfo.os_is_native_dsd) {
+                char cb[48];
+                os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+                snprintf(chain_s, sizeof(chain_s), "%s · Native %s · %s", route_s, cb, out_sr);
+            } else if (ainfo.os_is_dop) {
+                char cb[48];
+                os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
+                snprintf(chain_s, sizeof(chain_s), "%s · DoP %s · %s", route_s, cb, out_sr);
+            } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+                snprintf(chain_s, sizeof(chain_s), "%s · %d-bit · %s (%dx %s)",
+                         route_s, ainfo.hw_bit_depth, out_sr, ainfo.os_factor,
+                         os_filter_meta(ainfo.os_filter)->short_badge);
+            } else {
+                snprintf(chain_s, sizeof(chain_s), "%s · %d-bit · %s · 1x 原生",
+                         route_s, ainfo.hw_bit_depth, out_sr);
+            }
+            ui_draw_text(F_XS, chain_s, rx, 294, rw, ALIGN_LEFT,
+                         (ainfo.os_is_dop || ainfo.os_is_native_dsd) ? COL_PURP
+                         : (ainfo.out_route == ENGINE_ROUTE_USB ? COL_ACCENT : COL_BLUE));
+
+            const char *cd = ainfo.src_codec[0] ? ainfo.src_codec : "STREAM";
+            char s_sr[24] = "", s_bits[20] = "", s_br[28] = "", s_ch[16] = "";
+            if (ainfo.src_sample_rate > 0) fmt_rate_khz(ainfo.src_sample_rate, s_sr, sizeof(s_sr));
+            if (ainfo.src_bit_depth > 0) snprintf(s_bits, sizeof(s_bits), " · %d-bit", ainfo.src_bit_depth);
+            if (ainfo.src_bitrate_kbps > 0) snprintf(s_br, sizeof(s_br), " · %d kbps", ainfo.src_bitrate_kbps);
+            if (ainfo.src_channels > 0) snprintf(s_ch, sizeof(s_ch), " · %dch", ainfo.src_channels);
+            if (g_lrc_offset_ms != 0) {
+                snprintf(file_s, sizeof(file_s), "%s%s%s%s%s · 字幕 %+.1fs",
+                         cd, s_bits, s_sr[0] ? " · " : "", s_sr, s_br, (double)g_lrc_offset_ms / 1000.0);
+            } else if (s_sr[0]) {
+                snprintf(file_s, sizeof(file_s), "源文件: %s%s · %s%s%s", cd, s_bits, s_sr, s_br, s_ch);
+            } else {
+                snprintf(file_s, sizeof(file_s), "源文件: %s (流式直连)%s", cd, s_br);
+            }
+            ui_draw_text(F_XS, file_s, rx, 322, rw, ALIGN_LEFT, COL_GRAY);
+        } else if (g_lrc_offset_ms != 0) {
+            char off_s[48];
+            snprintf(off_s, sizeof(off_s), "字幕偏移 %+.1fs", (double)g_lrc_offset_ms / 1000.0);
+            ui_draw_text(F_XS, off_s, rx, 302, rw, ALIGN_LEFT, COL_DIM);
+        }
     }
 
     /* Lyric box: translucent glass panel over ambient background */
@@ -4168,35 +4305,47 @@ static void draw_usb_audio(const PlatformStatus *st) {
     }
 
     char fmt_s[40];
-    if (ainfo.using_usb && ainfo.hw_bit_depth > 0) {
+    if (ainfo.out_route != ENGINE_ROUTE_DMIX && ainfo.hw_bit_depth > 0) {
         snprintf(fmt_s, sizeof(fmt_s), "%d-bit PCM%s", ainfo.hw_bit_depth, ainfo.direct_hw ? " (hw)" : "");
     } else {
         snprintf(fmt_s, sizeof(fmt_s), "%s",
                  ainfo.is_float ? "32-bit Float" : (ainfo.bit_depth == 32 ? "32-bit PCM" : "16-bit PCM"));
     }
-    const char *eq_s = (ust.daemon_alive && ust.eq_enabled) ? ust.active_preset_name : "已旁路";
+    int is_bi = !(g_usb_cfg.enabled && ust.connected);
+    int eq_on_cur = is_bi ? (ust.daemon_alive && ust.builtin_eq_enabled) : (ust.daemon_alive && ust.eq_enabled);
+    const char *eq_nm_cur = is_bi ? ust.builtin_active_preset_name : ust.active_preset_name;
+    const char *eq_s = eq_on_cur ? (eq_nm_cur[0] ? eq_nm_cur : "已开启") : "已旁路";
     char out_sr_s[24];
     fmt_rate_khz(ainfo.sample_rate, out_sr_s, sizeof(out_sr_s));
-    if (ainfo.using_usb) {
+    if (ainfo.out_route == ENGINE_ROUTE_USB) {
         if (ainfo.os_is_native_dsd) {
             char cb[48];
             os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
-            snprintf(line2, sizeof(line2), "输出链路: Native %s · %s (hw 直驱) · EQ: %s",
+            snprintf(line2, sizeof(line2), "输出链路: Native %s · %s (hw 直驱) · USB EQ: %s",
                      cb, out_sr_s, eq_s);
         } else if (ainfo.os_is_dop) {
             char cb[48];
             os_combo_badge(ainfo.os_out_mode, ainfo.os_filter, cb, sizeof(cb));
-            snprintf(line2, sizeof(line2), "输出链路: %s · %s DoP %s · EQ: %s",
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s DoP %s · USB EQ: %s",
                      fmt_s, out_sr_s, cb, eq_s);
         } else if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
-            snprintf(line2, sizeof(line2), "输出链路: %s · %s (%dx %s) · EQ: %s",
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s (%dx %s) · USB EQ: %s",
                      fmt_s, out_sr_s, ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge, eq_s);
         } else {
-            snprintf(line2, sizeof(line2), "输出链路: %s · %s %s · EQ: %s",
+            snprintf(line2, sizeof(line2), "输出链路: %s · %s %s · USB EQ: %s",
                      fmt_s, out_sr_s, g_usb_cfg.native_rate ? "原生直通" : "固定", eq_s);
         }
+    } else if (ainfo.out_route == ENGINE_ROUTE_BUILTIN_DIRECT) {
+        const char *bi_dev = ust.hp_plugged ? "内置 3.5mm" : "内置扬声器";
+        if (ainfo.os_out_mode != OS_OUT_OFF && ainfo.os_factor > 1) {
+            snprintf(line2, sizeof(line2), "输出链路: %s直通 · %s · %s (%dx %s) · 内置 EQ: %s",
+                     bi_dev, fmt_s, out_sr_s, ainfo.os_factor, os_filter_meta(ainfo.os_filter)->short_badge, eq_s);
+        } else {
+            snprintf(line2, sizeof(line2), "输出链路: %s直通 · %s · %s · 内置 EQ: %s",
+                     bi_dev, fmt_s, out_sr_s, eq_s);
+        }
     } else {
-        snprintf(line2, sizeof(line2), "输出链路: %s · %s · 内置扬声器", fmt_s, out_sr_s);
+        snprintf(line2, sizeof(line2), "输出链路: %s · %s · 系统混音 · 内置 EQ: %s", fmt_s, out_sr_s, eq_s);
     }
 
     if (ust.daemon_alive && ust.connected && ust.card_index >= 0) {
@@ -4212,26 +4361,28 @@ static void draw_usb_audio(const PlatformStatus *st) {
                      ust.card_index, ust.card_name[0] ? ust.card_name : "USB Audio", ust.db_cur);
         }
     } else if (ust.daemon_alive) {
-        snprintf(line3, sizeof(line3), "守护 PID %d · %s · 等待插入 Type-C 音频设备",
+        snprintf(line3, sizeof(line3), "守护 PID %d · %s · 内置 card %d (%s) · USB/内置 EQ 独立保存",
                  ust.daemon_pid,
-                 (ust.eq_plugin_installed && ust.asound_hooked) ? "EQ已挂载" : "EQ未挂载");
+                 (ust.eq_plugin_installed && ust.asound_hooked) ? "EQ已挂载" : "EQ未挂载",
+                 ust.builtin_card_index >= 0 ? ust.builtin_card_index : 0,
+                 ust.hp_plugged ? "3.5mm 已插入" : "扬声器");
     } else {
         snprintf(line3, sizeof(line3), "守护进程未运行 (按 A 立即启动 UsbAudio 后台服务)");
     }
 
     ui_draw_text(F_S,  line1, 48, 82,  WIN_W - 96, ALIGN_LEFT, ainfo.playing_valid ? COL_ACCENT : COL_GRAY);
-    ui_draw_text(F_XS, line2, 48, 120, WIN_W - 96, ALIGN_LEFT, ainfo.using_usb ? COL_BLUE : COL_WHITE);
+    ui_draw_text(F_XS, line2, 48, 120, WIN_W - 96, ALIGN_LEFT, ainfo.out_route != ENGINE_ROUTE_DMIX ? COL_BLUE : COL_WHITE);
     ui_draw_text(F_XS, line3, 48, 154, WIN_W - 96, ALIGN_LEFT, ust.daemon_alive ? COL_GRAY : COL_ERR);
 
     /* 8 configurable option rows (y = 204..684) */
     const char *names[USB_OPT_COUNT] = {
-        "USB DAC 硬件详情",
+        is_bi ? "内置声卡硬件详情" : "USB DAC 硬件详情",
         "启用 USB 音频联动",
         "高位深音频管线",
-        "USB 采样率策略",
-        "热插拔自动响应",
-        "当前 USB EQ 开关",
-        "当前 EQ 预设",
+        "采样率自适应策略",
+        "热插拔自动响应 (USB/3.5mm)",
+        is_bi ? "当前内置全局 EQ 开关" : "当前 USB EQ 开关",
+        is_bi ? "当前内置 EQ 预设" : "当前 USB EQ 预设",
         "暗夜模式自动切 EQ"
     };
     char vals[USB_OPT_COUNT][96];
@@ -4239,24 +4390,25 @@ static void draw_usb_audio(const PlatformStatus *st) {
         snprintf(vals[0], sizeof(vals[0]), "%.28s · 查看全部位深与采样率 ›",
                  ust.card_name[0] ? ust.card_name : "USB DAC");
     } else {
-        snprintf(vals[0], sizeof(vals[0]), "未接入外部 USB DAC");
+        snprintf(vals[0], sizeof(vals[0]), "A133P audiocodec (%s) · 查看实时参数 ›",
+                 ust.hp_plugged ? "3.5mm" : "扬声器");
     }
     snprintf(vals[1], sizeof(vals[1]), "%s", g_usb_cfg.enabled ? "开" : "关");
-    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? "32-bit 整数无损直通" : "标准 16-bit");
+    snprintf(vals[2], sizeof(vals[2]), "%s", g_usb_cfg.hi_res_32bit ? "32/24-bit 整数无损直通" : "标准 16-bit");
     snprintf(vals[3], sizeof(vals[3]), "%s", g_usb_cfg.native_rate ? "原生自适应直通" : "固定 48 kHz");
     snprintf(vals[4], sizeof(vals[4]), "%s  ›", usbaudio_link_hotplug_mode_label(g_usb_cfg.hotplug_mode));
-    snprintf(vals[5], sizeof(vals[5]), "%s", ust.eq_enabled ? "开启" : "直通关闭 (Bypass)");
-    snprintf(vals[6], sizeof(vals[6]), "%s  ›", ust.active_preset_name[0] ? ust.active_preset_name : "平直原声 (Flat)");
+    snprintf(vals[5], sizeof(vals[5]), "%s", eq_on_cur ? "开启" : "直通关闭 (Bypass)");
+    snprintf(vals[6], sizeof(vals[6]), "%s  ›", eq_nm_cur[0] ? eq_nm_cur : "平直原声 (Flat)");
     snprintf(vals[7], sizeof(vals[7]), "%s  ›", usbaudio_link_dim_eq_label(g_usb_cfg.dim_eq_preset));
 
     int accent_flags[USB_OPT_COUNT] = {
-        (ust.daemon_alive && ust.connected),
+        1,
         g_usb_cfg.enabled,
         g_usb_cfg.hi_res_32bit,
         g_usb_cfg.native_rate,
         g_usb_cfg.hotplug_mode != USB_HOTPLUG_MODE_OFF,
-        ust.eq_enabled,
-        ust.active_preset_idx > 0,
+        eq_on_cur,
+        (is_bi ? ust.builtin_active_preset_idx : ust.active_preset_idx) > 0,
         g_usb_cfg.dim_eq_preset != USB_DIM_EQ_NONE
     };
 
@@ -4403,12 +4555,14 @@ static void draw_usb_dac_detail(const PlatformStatus *st) {
     usbaudio_link_get_state(&ust);
     char all_sr[280], dsd_sum[96];
     fmt_dac_dsd_summary(&g_dac_detail, dsd_sum, sizeof(dsd_sum));
-    if (ust.num_supported_rates > 0) {
+    const int *rate_list = (ust.connected && ust.num_supported_rates > 0) ? ust.supported_rates : ust.builtin_rates;
+    int rate_cnt = (ust.connected && ust.num_supported_rates > 0) ? ust.num_supported_rates : ust.num_builtin_rates;
+    if (rate_cnt > 0) {
         char rlo[24], rhi[24];
-        fmt_rate_khz(ust.supported_rates[0], rlo, sizeof(rlo));
-        fmt_rate_khz(ust.supported_rates[ust.num_supported_rates - 1], rhi, sizeof(rhi));
+        fmt_rate_khz(rate_list[0], rlo, sizeof(rlo));
+        fmt_rate_khz(rate_list[rate_cnt - 1], rhi, sizeof(rhi));
         snprintf(all_sr, sizeof(all_sr), "PCM: %s ~ %s (%d档)  ·  DSD: %s",
-                 rlo, rhi, ust.num_supported_rates, dsd_sum);
+                 rlo, rhi, rate_cnt, dsd_sum);
     } else {
         snprintf(all_sr, sizeof(all_sr), "DSD: %s", dsd_sum);
     }
@@ -4949,13 +5103,8 @@ int main(int argc, char **argv) {
         };
         scr_hw_init(&hw_cb);
     }
-    if (usbaudio_link_daemon_alive() && g_usb_cfg.enabled) {
-        UsbLinkState ust;
-        usbaudio_link_get_state(&ust);
-        if (ust.connected && ust.card_index >= 0) {
-            apply_usb_audio_route(0);
-        }
-    }
+    /* Activate best exclusive direct route on startup (USB DAC > Built-in audiocodec 24-bit) */
+    apply_usb_audio_route(0);
 
     for (int i = 0; i < COVER_WORKERS; i++) {
         pthread_create(&g_cover_thr[i], NULL, cover_thread_fn, NULL);
@@ -5209,10 +5358,28 @@ int main(int argc, char **argv) {
                         }
                     }
                     apply_usb_audio_route(pause_on_unplug);
-                    show_toast(pause_on_unplug ? "USB 音频已拔出，已自动暂停" : "USB 音频已拔出，已切回内置扬声器");
+                    show_toast(pause_on_unplug ? "USB 音频已拔出，已自动暂停" : "USB 音频已拔出，已切回内置 24-bit 直通");
                 }
                 if (g_scr == SCR_USB_DAC_DETAIL) {
-                    g_scr = SCR_USB_AUDIO;
+                    usbaudio_link_get_dac_detail(&g_dac_detail);
+                }
+            } else if (usb_ev == USB_HOTPLUG_HP_PLUGGED) {
+                if (!ust.connected) {
+                    show_toast("已接入 3.5mm 耳机");
+                }
+            } else if (usb_ev == USB_HOTPLUG_HP_UNPLUGGED) {
+                if (!ust.connected) {
+                    if (g_usb_cfg.hotplug_mode == USB_HOTPLUG_MODE_FULL) {
+                        EngineSnap sn_hp;
+                        engine_snapshot(&sn_hp);
+                        if (sn_hp.valid && !sn_hp.paused) {
+                            resume_capture_current(1);
+                            engine_set_pause(1);
+                        }
+                        show_toast("3.5mm 耳机已拔出，已自动暂停");
+                    } else {
+                        show_toast("3.5mm 耳机已拔出，切回扬声器");
+                    }
                 }
             } else if (usb_ev == USB_HOTPLUG_DAEMON_LOST) {
                 EngineAudioInfo ainfo;

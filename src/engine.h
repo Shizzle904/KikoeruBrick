@@ -34,10 +34,18 @@ typedef struct {
     char error[128];
 } EngineSnap;
 
+typedef enum {
+    ENGINE_ROUTE_DMIX = 0,
+    ENGINE_ROUTE_BUILTIN_DIRECT = 1,
+    ENGINE_ROUTE_USB = 2
+} EngineAudioRoute;
+
 typedef struct {
+    EngineAudioRoute out_route;       /* DMIX / BUILTIN_DIRECT / USB */
     int          use_usb;             /* 1 = route to USB DAC, 0 = built-in speaker/codec */
-    int          card_index;          /* ALSA card index (>= 1) when use_usb == 1 */
-    int          hi_res_32bit;        /* 1 = prefer direct hw S32 -> plughw S32 -> S16 on USB DAC */
+    int          allow_dsd;           /* 1 = USB DAC allows Native DSD / DoP; 0 = built-in PCM only */
+    int          card_index;          /* ALSA card index (>= 0) when direct route is active */
+    int          hi_res_32bit;        /* 1 = prefer 32/24-bit lossless direct, 0 = standard 16-bit */
     int          native_rate;         /* 1 = match track native rate against supported_rates */
     int          supported_rates[16];
     int          num_supported_rates;
@@ -52,6 +60,7 @@ typedef struct {
 } EngineAudioConfig;
 
 typedef struct {
+    EngineAudioRoute out_route;
     int    using_usb;
     int    card_index;
     int    sample_rate;         /* Active output sample rate (Hz) */

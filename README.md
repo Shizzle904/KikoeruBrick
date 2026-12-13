@@ -2,7 +2,7 @@
 
 专为 **Trimui Brick**（`TG3040` / Allwinner A133P，Stock OS）打造的原生 **C99/C++14 + SDL2** 局域网音声客户端，对接 [kikoeru-express](https://github.com/Number178/kikoeru-express) 后端服务。
 
-> **🎧 强烈推荐搭配：[UsbAudioBrick](https://github.com/Shizzle904/UsbAudioBrick)（`v1.2.0+` Type-C USB DAC 高解析直通联动）**
+> **🎧 推荐/最低版本依赖：[UsbAudioBrick >= v2.0.0](https://github.com/Shizzle904/UsbAudioBrick)（内置声卡 24-bit 无损直通 + Type-C USB DAC 独立 EQ 深度联动）**
 >
 > `KikoeruBrick` 内置与 `UsbAudioBrick` 的**零强耦合深度联动引擎**：自动检测安装与应用内一键拉起服务；支持 `hw:N,0` 直接独占 `S32_LE`（最高 `384 kHz`）与 **Native DSD64 / DSD128 / DSD256 (`11.29 MHz`)** 直驱；支持热插拔无缝续播、拔出瞬间暂停防社死、USB DAC 线控 HID 按键（`/tmp/kikoeru.ctl`）、播放页 `X` 盲操切 EQ 及暗夜床头模式自动切 EQ。
 
@@ -84,7 +84,7 @@
 
 ## 📦 Trimui Brick (Stock OS) 安装指南
 
-1. **拷贝程序目录**：下载 Release 压缩包 `KikoeruBrick_v1.5.0.zip`，解压得到 `Kikoeru` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/Kikoeru/`（已内置 ARM64 静态 `bin/ffmpeg` 7.0.2-static，开箱即用）。
+1. **拷贝程序目录**：下载 Release 压缩包 `KikoeruBrick_v1.6.0.zip`，解压得到 `Kikoeru` 文件夹，完整复制到 TF 卡的 `/mnt/SDCARD/Apps/Kikoeru/`（已内置 ARM64 静态 `bin/ffmpeg` 7.0.2-static，开箱即用；使用内置声卡 24-bit 独占直通与独立 EQ 需安装 **`UsbAudioBrick >= v2.0.0`**）。
 2. **创建配置文件**：将 `config.ini.example` 重命名为 `config.ini`，填写你的局域网 / Tailscale 服务端地址与凭据：
    ```ini
    server=http://192.168.1.100:8888

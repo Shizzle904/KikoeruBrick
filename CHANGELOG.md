@@ -3,6 +3,31 @@
 All notable changes to **KikoeruBrick** are documented in this file.  
 This project adheres to [Semantic Versioning (SemVer)](https://semver.org/).
 
+## [1.6.0] - 2026-12-13
+
+> **⚠️ 最低依赖说明**：内置声卡 24-bit 独占直通、设备绑定独立 EQ 与 3.5mm 耳机热插拔联动需配套 **[UsbAudioBrick >= v2.0.0](https://github.com/Shizzle904/UsbAudioBrick/releases/tag/v2.0.0)**（依赖 `v2.0.0` 新增的全志 `sun50iw10-codec` `S24_LE` MSB 左对齐修复、`/tmp/usbeq_builtin_params.bin` 独立 SHM 与 `hp_plugged` 监听）。
+
+### Added & Changed
+- **内置声卡 24-bit 独占无损直通与 DSD 安全拦截**：
+  - 新增三态音频路由 `ENGINE_ROUTE_DMIX / ENGINE_ROUTE_BUILTIN_DIRECT / ENGINE_ROUTE_USB`；启动时自动激活最佳直通链路（`USB DAC` > `内置 audiocodec 24-bit`），支持 `44.1 / 48 / 96 / 192 kHz` 按轨自适应与 PCM 超采样。
+  - 内置态硬门禁屏蔽 Native DSD / DoP，保留用户为 USB DAC 设置的 DSD 偏好并安全回退至 PCM `192 kHz`（硬件超采样页与引擎弹窗均明确提示 `[内置→PCM]` 与 44.1k 跨族升频说明）。
+- **USB DAC 与内置声卡「设备绑定独立 EQ」及 3.5mm 热插拔防社死**：
+  - 完整适配 `UsbAudioBrick v2.0.0` 双 SHM 与 `settings.json` `"builtin_eq"` 独立配置；播放页 `X` 快捷菜单、音频联动设置页与暗夜模式自动切 EQ 均随当前设备自动切换控制目标（`USB EQ` / `内置 EQ`），互不覆盖。
+  - 新增 3.5mm 耳机孔插拔监听：顶栏实时显示 `3.5mm` 徽章，插入不断流，拔出按热插拔策略自动暂停并保存续播进度。
+- **播放页音频链路与源文件详情展示 & 内置声卡硬件详情**：
+  - 播放页顶栏新增内置直通 / 超采样 / 独立 EQ 徽章，封面右侧新增双行「实时输出链路 + 源文件详情（格式/位深/采样率/比特率/声道）」。
+  - 未接 USB DAC 时「硬件详情」页支持直接查看内置 `Allwinner A133P audiocodec` 的实时 `hw_params` 与支持格式列表。
+
+---
+
+## [1.5.0] - 2026-12-12
+
+### Added & Changed
+- 移植 `SonataBrick` 同源 HQPlayer 风格两阶段解耦 SoC 实时超采样与 1-bit DSD 引擎（5 款风格滤波 + 6 款高精透明滤波 + `CLANS-7` / `Trellis-4` EC DSD64/128 + `usbdevfs` 独占 `Native DSD256`）。
+- 引入 Lipshitz 5-tap 噪声整形抖动、True-Peak ISP 限幅器、三标签硬件中心、USB HID 按键 FIFO（`/tmp/kikoeru.ctl`）及 `card 0` 冷启动支持。
+
+---
+
 ## [1.4.2] - 2026-12-04
 
 ### Added

@@ -29,7 +29,9 @@ typedef enum {
     USB_HOTPLUG_NONE = 0,
     USB_HOTPLUG_CONNECTED,
     USB_HOTPLUG_DISCONNECTED,
-    USB_HOTPLUG_DAEMON_LOST
+    USB_HOTPLUG_DAEMON_LOST,
+    USB_HOTPLUG_HP_PLUGGED,
+    USB_HOTPLUG_HP_UNPLUGGED
 } UsbHotplugEvent;
 
 typedef enum {
@@ -83,11 +85,24 @@ typedef struct {
     char   hid_name[128];
     char   hid_last_key[48];
 
-    /* Synced EQ state */
+    /* Synced USB DAC EQ state */
     int    eq_enabled;
     int    active_preset_idx;
     char   active_preset_id[32];
     char   active_preset_name[48];
+
+    /* Built-in audiocodec state & independent device-bound EQ */
+    int          builtin_card_index;
+    char         builtin_card_name[64];
+    int          builtin_rates[USBLINK_MAX_RATES];
+    int          num_builtin_rates;
+    unsigned int builtin_fmt_mask;
+    int          hp_plugged;
+    int          builtin_dmix_eq_hooked;
+    int          builtin_eq_enabled;
+    int          builtin_active_preset_idx;
+    char         builtin_active_preset_id[32];
+    char         builtin_active_preset_name[48];
 } UsbLinkState;
 
 void        usbaudio_link_init(void);
@@ -139,6 +154,11 @@ const char *usbaudio_link_preset_id(int idx);
 int         usbaudio_link_set_eq_enabled(int enabled);
 int         usbaudio_link_select_preset(int preset_idx);
 int         usbaudio_link_select_preset_by_id(const char *preset_id);
+
+/* Device-bound independent EQ APIs: is_builtin=0 (USB DAC) / is_builtin=1 (Built-in audiocodec) */
+int         usbaudio_link_set_eq_enabled_for(int is_builtin, int enabled);
+int         usbaudio_link_select_preset_for(int is_builtin, int preset_idx);
+int         usbaudio_link_select_preset_by_id_for(int is_builtin, const char *preset_id);
 
 const char *usbaudio_link_hotplug_mode_label(int mode);
 const char *usbaudio_link_dim_eq_label(int mode);

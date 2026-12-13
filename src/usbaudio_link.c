@@ -18,10 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define USBEQ_SHM_PATH     "/tmp/usbeq_params.bin"
-#define USBEQ_STATE_PATH   "/tmp/usbaudio_state.json"
-#define USBEQ_DAEMON_PID   "/tmp/usbaudio_daemon.pid"
-#define USBEQ_RELOAD_FLAG  "/tmp/usbaudio_reload"
+#define USBEQ_SHM_PATH         "/tmp/usbeq_params.bin"
+#define USBEQ_BUILTIN_SHM_PATH "/tmp/usbeq_builtin_params.bin"
+#define USBEQ_STATE_PATH       "/tmp/usbaudio_state.json"
+#define USBEQ_DAEMON_PID       "/tmp/usbaudio_daemon.pid"
+#define USBEQ_RELOAD_FLAG      "/tmp/usbaudio_reload"
 
 #define USBEQ_MAGIC        0x55534245u
 #define USBEQ_ABI_VER      1u
@@ -70,6 +71,15 @@ typedef struct {
 } LinkPreset;
 
 typedef struct {
+    int       eq_enabled;
+    char      active_preset_id[32];
+    int       eq_mode;
+    int       auto_preamp;
+    float     preamp_db;
+    UsbEqBand bands[USBLINK_MAX_BANDS];
+} EqProfile;
+
+typedef struct {
     int       vol_curve;
     int       eq_enabled;
     int       eq_install_on_boot;
@@ -78,6 +88,7 @@ typedef struct {
     int       auto_preamp;
     float     preamp_db;
     UsbEqBand bands[USBLINK_MAX_BANDS];
+    EqProfile builtin_eq;
 } LinkSettings;
 
 static const float DEFAULT_FREQS[USBLINK_MAX_BANDS] = {
@@ -98,6 +109,44 @@ static time_t       g_presets_mtime = 0;
 static int          g_prev_alive = 0;
 static int          g_prev_connected = 0;
 static int          g_prev_card = -1;
+static int          g_prev_hp_plugged = -1;
+
+static int detect_builtin_audiocodec_card(void) {
+    for (int i = 0; i < 8; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/asound/card%d/id", i);
+        FILE *fp = fopen(p, "r");
+        if (!fp) continue;
+        char id[64] = "";
+        int match = 0;
+        if (fgets(id, (int)sizeof(id), fp)) {
+            size_t l = strlen(id);
+            while (l > 0 && (id[l - 1] == '\n' || id[l - 1] == '\r' || id[l - 1] == ' ')) id[--l] = '\0';
+            if (strcmp(id, "audiocodec") == 0) match = 1;
+        }
+        fclose(fp);
+        if (match) return i;
+    }
+    return 0;
+}
+
+static void populate_builtin_fallback(UsbLinkState *st) {
+    if (!st) return;
+    if (st->builtin_card_index < 0) {
+        st->builtin_card_index = detect_builtin_audiocodec_card();
+    }
+    if (!st->builtin_card_name[0]) {
+        snprintf(st->builtin_card_name, sizeof(st->builtin_card_name), "audiocodec");
+    }
+    if (st->num_builtin_rates <= 0) {
+        static const int def_rates[4] = { 44100, 48000, 96000, 192000 };
+        for (int i = 0; i < 4; i++) st->builtin_rates[i] = def_rates[i];
+        st->num_builtin_rates = 4;
+    }
+    if (st->builtin_fmt_mask == 0u) {
+        st->builtin_fmt_mask = USBLINK_FMT_S16 | USBLINK_FMT_S24;
+    }
+}
 
 static float clamp_f(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -191,6 +240,22 @@ static void init_builtin_presets(void) {
     g_preset_count = USBLINK_MAX_PRESETS;
 }
 
+static void eq_profile_default(EqProfile *p, int default_enabled) {
+    memset(p, 0, sizeof(*p));
+    p->eq_enabled = default_enabled ? 1 : 0;
+    snprintf(p->active_preset_id, sizeof(p->active_preset_id), "flat");
+    p->eq_mode = EQ_MODE_GEQ;
+    p->auto_preamp = 1;
+    p->preamp_db = 0.0f;
+    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
+        p->bands[i].type = EQ_TYPE_PK;
+        p->bands[i].enabled = 1;
+        p->bands[i].freq_hz = DEFAULT_FREQS[i];
+        p->bands[i].gain_db = 0.0f;
+        p->bands[i].q = 1.414f;
+    }
+}
+
 static void settings_default(LinkSettings *s) {
     memset(s, 0, sizeof(*s));
     s->vol_curve = 0;
@@ -207,6 +272,7 @@ static void settings_default(LinkSettings *s) {
         s->bands[i].gain_db = 0.0f;
         s->bands[i].q = 1.414f;
     }
+    eq_profile_default(&s->builtin_eq, 0);
 }
 
 static void bands_from_json(const cJSON *arr, UsbEqBand *bands) {
@@ -458,6 +524,16 @@ static void sync_preset_label_to_state(void) {
     } else {
         snprintf(g_state.active_preset_name, sizeof(g_state.active_preset_name), "平直原声 (Flat)");
     }
+
+    g_state.builtin_eq_enabled = g_settings.builtin_eq.eq_enabled ? 1 : 0;
+    snprintf(g_state.builtin_active_preset_id, sizeof(g_state.builtin_active_preset_id), "%s", g_settings.builtin_eq.active_preset_id);
+    int bidx = find_preset_index_by_id(g_settings.builtin_eq.active_preset_id);
+    g_state.builtin_active_preset_idx = bidx;
+    if (bidx >= 0 && bidx < g_preset_count) {
+        snprintf(g_state.builtin_active_preset_name, sizeof(g_state.builtin_active_preset_name), "%s", g_presets[bidx].name);
+    } else {
+        snprintf(g_state.builtin_active_preset_name, sizeof(g_state.builtin_active_preset_name), "平直原声 (Flat)");
+    }
 }
 
 static void load_app_presets_if_changed(int force) {
@@ -465,7 +541,10 @@ static void load_app_presets_if_changed(int force) {
     char path[320];
     snprintf(path, sizeof(path), "%s/presets.json", g_state.appdir);
     struct stat st;
-    if (stat(path, &st) != 0) return;
+    if (stat(path, &st) != 0) {
+        snprintf(path, sizeof(path), "%s/eq_presets.json", g_state.appdir);
+        if (stat(path, &st) != 0) return;
+    }
     if (!force && st.st_mtime == g_presets_mtime) return;
     g_presets_mtime = st.st_mtime;
 
@@ -553,13 +632,33 @@ static void load_app_settings_if_changed(int force) {
     if (cJSON_IsNumber(v)) g_settings.preamp_db = clamp_f((float)v->valuedouble, -15.0f, 6.0f);
     bands_from_json(cJSON_GetObjectItemCaseSensitive(root, "bands"), g_settings.bands);
 
+    cJSON *bi = cJSON_GetObjectItemCaseSensitive(root, "builtin_eq");
+    if (cJSON_IsObject(bi)) {
+        v = cJSON_GetObjectItemCaseSensitive(bi, "eq_enabled");
+        if (cJSON_IsBool(v)) g_settings.builtin_eq.eq_enabled = cJSON_IsTrue(v) ? 1 : 0;
+        else if (cJSON_IsNumber(v)) g_settings.builtin_eq.eq_enabled = v->valueint ? 1 : 0;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "active_preset_id");
+        if (cJSON_IsString(v) && v->valuestring) {
+            snprintf(g_settings.builtin_eq.active_preset_id, sizeof(g_settings.builtin_eq.active_preset_id), "%s", v->valuestring);
+        }
+        v = cJSON_GetObjectItemCaseSensitive(bi, "eq_mode");
+        if (cJSON_IsNumber(v)) g_settings.builtin_eq.eq_mode = v->valueint ? EQ_MODE_PEQ : EQ_MODE_GEQ;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "auto_preamp");
+        if (cJSON_IsBool(v)) g_settings.builtin_eq.auto_preamp = cJSON_IsTrue(v) ? 1 : 0;
+        else if (cJSON_IsNumber(v)) g_settings.builtin_eq.auto_preamp = v->valueint ? 1 : 0;
+        v = cJSON_GetObjectItemCaseSensitive(bi, "preamp_db");
+        if (cJSON_IsNumber(v)) g_settings.builtin_eq.preamp_db = clamp_f((float)v->valuedouble, -15.0f, 6.0f);
+        bands_from_json(cJSON_GetObjectItemCaseSensitive(bi, "bands"), g_settings.builtin_eq.bands);
+    }
+
     cJSON_Delete(root);
     sync_preset_label_to_state();
 }
 
-static int save_app_settings_and_shm(void) {
-    /* 1. Write /tmp/usbeq_params.bin immediately for zero-latency live EQ switch */
-    int fd = open(USBEQ_SHM_PATH, O_RDWR | O_CREAT, 0644);
+static void write_eq_shm_file(const char *shm_path, int enabled, int eq_mode,
+                              int auto_preamp, float preamp_db,
+                              const UsbEqBand *bands, int preserve_sw_vol) {
+    int fd = open(shm_path, O_RDWR | O_CREAT, 0644);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) != 0 || (size_t)st.st_size != sizeof(UsbEqShm)) {
@@ -569,38 +668,52 @@ static int save_app_settings_and_shm(void) {
             }
         }
     }
-    if (fd >= 0) {
-        void *p = mmap(NULL, sizeof(UsbEqShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (p != MAP_FAILED) {
-            UsbEqShm *dst = (UsbEqShm *)p;
-            uint32_t next_ver = 1;
-            int32_t sw_act = 0;
-            float sw_gain = 1.0f;
-            if (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER) {
-                next_ver = dst->version + 1;
-                sw_act = dst->sw_vol_active;
-                sw_gain = dst->sw_vol_gain;
-            }
-            dst->magic = USBEQ_MAGIC;
-            dst->abi_ver = USBEQ_ABI_VER;
-            dst->enabled = g_settings.eq_enabled ? 1 : 0;
-            dst->eq_mode = g_settings.eq_mode;
-            dst->auto_preamp = g_settings.auto_preamp ? 1 : 0;
-            dst->num_bands = USBLINK_MAX_BANDS;
-            dst->preamp_db = clamp_f(g_settings.preamp_db, -15.0f, 6.0f);
-            for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
-                dst->bands[i] = g_settings.bands[i];
-            }
-            dst->sw_vol_active = sw_act;
-            dst->sw_vol_gain = sw_gain;
-            __sync_synchronize();
-            dst->version = next_ver;
-            munmap(dst, sizeof(UsbEqShm));
+    if (fd < 0) return;
+    void *p = mmap(NULL, sizeof(UsbEqShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return;
+
+    UsbEqShm *dst = (UsbEqShm *)p;
+    uint32_t next_ver = 1;
+    int32_t sw_act = 0;
+    float sw_gain = 1.0f;
+    if (dst->magic == USBEQ_MAGIC && dst->abi_ver == USBEQ_ABI_VER) {
+        next_ver = dst->version + 1;
+        if (preserve_sw_vol) {
+            sw_act = dst->sw_vol_active;
+            sw_gain = dst->sw_vol_gain;
         }
     }
+    dst->magic = USBEQ_MAGIC;
+    dst->abi_ver = USBEQ_ABI_VER;
+    dst->enabled = enabled ? 1 : 0;
+    dst->eq_mode = eq_mode;
+    dst->auto_preamp = auto_preamp ? 1 : 0;
+    dst->num_bands = USBLINK_MAX_BANDS;
+    dst->preamp_db = clamp_f(preamp_db, -15.0f, 6.0f);
+    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
+        dst->bands[i] = bands[i];
+    }
+    dst->sw_vol_active = preserve_sw_vol ? sw_act : 0;
+    dst->sw_vol_gain = preserve_sw_vol ? sw_gain : 1.0f;
+    __sync_synchronize();
+    dst->version = next_ver;
+    munmap(dst, sizeof(UsbEqShm));
+}
 
-    /* 2. Persist to <appdir>/settings.json so UsbAudioBrick UI stays in sync */
+static int save_app_settings_and_shm(int is_builtin) {
+    /* 1. Write target SHM immediately for zero-latency live EQ switch */
+    if (is_builtin) {
+        write_eq_shm_file(USBEQ_BUILTIN_SHM_PATH, g_settings.builtin_eq.eq_enabled,
+                          g_settings.builtin_eq.eq_mode, g_settings.builtin_eq.auto_preamp,
+                          g_settings.builtin_eq.preamp_db, g_settings.builtin_eq.bands, 0);
+    } else {
+        write_eq_shm_file(USBEQ_SHM_PATH, g_settings.eq_enabled,
+                          g_settings.eq_mode, g_settings.auto_preamp,
+                          g_settings.preamp_db, g_settings.bands, 1);
+    }
+
+    /* 2. Persist BOTH USB EQ and Built-in EQ to <appdir>/settings.json */
     if (g_state.appdir[0]) {
         char path[320];
         snprintf(path, sizeof(path), "%s/settings.json", g_state.appdir);
@@ -613,6 +726,16 @@ static int save_app_settings_and_shm(void) {
         cJSON_AddBoolToObject(root, "auto_preamp", g_settings.auto_preamp ? 1 : 0);
         cJSON_AddNumberToObject(root, "preamp_db", (double)g_settings.preamp_db);
         cJSON_AddItemToObject(root, "bands", bands_to_json(g_settings.bands));
+
+        cJSON *bi = cJSON_CreateObject();
+        cJSON_AddBoolToObject(bi, "eq_enabled", g_settings.builtin_eq.eq_enabled ? 1 : 0);
+        cJSON_AddStringToObject(bi, "active_preset_id", g_settings.builtin_eq.active_preset_id);
+        cJSON_AddNumberToObject(bi, "eq_mode", g_settings.builtin_eq.eq_mode);
+        cJSON_AddBoolToObject(bi, "auto_preamp", g_settings.builtin_eq.auto_preamp ? 1 : 0);
+        cJSON_AddNumberToObject(bi, "preamp_db", (double)g_settings.builtin_eq.preamp_db);
+        cJSON_AddItemToObject(bi, "bands", bands_to_json(g_settings.builtin_eq.bands));
+        cJSON_AddItemToObject(root, "builtin_eq", bi);
+
         char *out = cJSON_Print(root);
         cJSON_Delete(root);
         if (out) {
@@ -717,6 +840,50 @@ static void parse_state_json_if_changed(int force) {
     if (cJSON_IsString(v) && v->valuestring) {
         snprintf(g_state.hid_last_key, sizeof(g_state.hid_last_key), "%s", v->valuestring);
     }
+
+    /* Built-in audiocodec fields */
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_card_index");
+    if (cJSON_IsNumber(v)) g_state.builtin_card_index = v->valueint;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_card_name");
+    if (cJSON_IsString(v) && v->valuestring && v->valuestring[0]) {
+        snprintf(g_state.builtin_card_name, sizeof(g_state.builtin_card_name), "%s", v->valuestring);
+    }
+    v = cJSON_GetObjectItemCaseSensitive(root, "hp_plugged");
+    if (cJSON_IsBool(v)) g_state.hp_plugged = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_state.hp_plugged = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_eq_enabled");
+    if (cJSON_IsBool(v)) g_state.builtin_eq_enabled = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_state.builtin_eq_enabled = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_dmix_eq_hooked");
+    if (cJSON_IsBool(v)) g_state.builtin_dmix_eq_hooked = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) g_state.builtin_dmix_eq_hooked = v->valueint ? 1 : 0;
+
+    cJSON *brarr = cJSON_GetObjectItemCaseSensitive(root, "builtin_rates");
+    if (cJSON_IsArray(brarr)) {
+        g_state.num_builtin_rates = 0;
+        int n = cJSON_GetArraySize(brarr);
+        for (int i = 0; i < n && g_state.num_builtin_rates < USBLINK_MAX_RATES; i++) {
+            cJSON *el = cJSON_GetArrayItem(brarr, i);
+            if (cJSON_IsNumber(el) && el->valueint >= 8000) {
+                g_state.builtin_rates[g_state.num_builtin_rates++] = el->valueint;
+            }
+        }
+    }
+    cJSON *bfarr = cJSON_GetObjectItemCaseSensitive(root, "builtin_formats");
+    if (cJSON_IsArray(bfarr)) {
+        unsigned int bm = 0u;
+        int n = cJSON_GetArraySize(bfarr);
+        for (int i = 0; i < n; i++) {
+            cJSON *el = cJSON_GetArrayItem(bfarr, i);
+            if (cJSON_IsString(el) && el->valuestring) {
+                if (strstr(el->valuestring, "S16")) bm |= USBLINK_FMT_S16;
+                if (strstr(el->valuestring, "S24")) bm |= USBLINK_FMT_S24;
+                if (strstr(el->valuestring, "S32")) bm |= USBLINK_FMT_S32;
+            }
+        }
+        if (bm != 0u) g_state.builtin_fmt_mask = bm;
+    }
+    populate_builtin_fallback(&g_state);
     cJSON_Delete(root);
 
     if (g_state.connected && g_state.card_index >= 0) {
@@ -739,6 +906,8 @@ static void parse_state_json_if_changed(int force) {
 void usbaudio_link_init(void) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.card_index = -1;
+    g_state.builtin_card_index = -1;
+    populate_builtin_fallback(&g_state);
     init_builtin_presets();
     settings_default(&g_settings);
 
@@ -755,6 +924,7 @@ void usbaudio_link_init(void) {
     g_prev_alive = g_state.daemon_alive;
     g_prev_connected = g_state.connected;
     g_prev_card = g_state.card_index;
+    g_prev_hp_plugged = g_state.hp_plugged;
 }
 
 void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
@@ -794,6 +964,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
                 g_state.app_installed = 1;
             }
         }
+        populate_builtin_fallback(&g_state);
     }
 
     if (out_event) {
@@ -807,6 +978,8 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
             } else if (g_prev_connected && g_state.connected &&
                        g_state.card_index != g_prev_card && g_state.card_index >= 0) {
                 *out_event = USB_HOTPLUG_CONNECTED;
+            } else if (g_prev_hp_plugged >= 0 && g_state.hp_plugged != g_prev_hp_plugged) {
+                *out_event = g_state.hp_plugged ? USB_HOTPLUG_HP_PLUGGED : USB_HOTPLUG_HP_UNPLUGGED;
             }
         }
     }
@@ -814,6 +987,7 @@ void usbaudio_link_poll(unsigned int now_ms, int screen_off, int force,
     g_prev_alive = alive;
     g_prev_connected = g_state.connected;
     g_prev_card = g_state.card_index;
+    g_prev_hp_plugged = g_state.hp_plugged;
 }
 
 int usbaudio_link_app_installed(void) {
@@ -887,7 +1061,59 @@ int usbaudio_link_get_dac_detail(UsbDacDetail *out) {
     out->card_index = -1;
 
     if (!g_state.daemon_alive || !g_state.connected || g_state.card_index < 0) {
-        return -1;
+        /* Fallback: report built-in Allwinner A133P audiocodec hardware specs & live hw_params */
+        populate_builtin_fallback(&g_state);
+        if (g_state.builtin_card_index < 0) return -1;
+        int bcard = g_state.builtin_card_index;
+        out->valid = 1;
+        out->card_index = bcard;
+        snprintf(out->card_name, sizeof(out->card_name),
+                 "Allwinner A133P audiocodec (%s)", g_state.hp_plugged ? "3.5mm" : "扬声器");
+        snprintf(out->usbid, sizeof(out->usbid), "SoC Built-in");
+        snprintf(out->mixer_name, sizeof(out->mixer_name), "digital volume (keymon)");
+        out->db_min = -74.24;
+        out->db_max = 0.0;
+        out->db_cur = 0.0;
+        out->sw_vol_fallback = 0;
+
+        /* Two built-in PCM formats: S24_LE (24-bit) and S16_LE (16-bit) */
+        out->num_altsets = 2;
+        out->altsets[0].altset_id = 1;
+        snprintf(out->altsets[0].format, sizeof(out->altsets[0].format), "S24_LE (MSB 24-bit)");
+        out->altsets[0].bit_depth = 24;
+        out->altsets[0].channels = 2;
+        out->altsets[0].num_rates = g_state.num_builtin_rates;
+        for (int i = 0; i < g_state.num_builtin_rates; i++) out->altsets[0].rates[i] = g_state.builtin_rates[i];
+
+        out->altsets[1].altset_id = 2;
+        snprintf(out->altsets[1].format, sizeof(out->altsets[1].format), "S16_LE");
+        out->altsets[1].bit_depth = 16;
+        out->altsets[1].channels = 2;
+        out->altsets[1].num_rates = g_state.num_builtin_rates;
+        for (int i = 0; i < g_state.num_builtin_rates; i++) out->altsets[1].rates[i] = g_state.builtin_rates[i];
+
+        char bpath[96];
+        snprintf(bpath, sizeof(bpath), "/proc/asound/card%d/pcm0p/sub0/hw_params", bcard);
+        FILE *bfp = fopen(bpath, "r");
+        if (bfp) {
+            char line[128];
+            while (fgets(line, sizeof(line), bfp)) {
+                trim_line(line);
+                if (strcmp(line, "closed") == 0) { out->hw_active = 0; break; }
+                if (strncmp(line, "format:", 7) == 0) {
+                    const char *p = line + 7;
+                    while (*p == ' ' || *p == '\t') p++;
+                    snprintf(out->hw_format, sizeof(out->hw_format), "%s", p);
+                    out->hw_active = 1;
+                } else if (strncmp(line, "channels:", 9) == 0) {
+                    out->hw_channels = atoi(line + 9);
+                } else if (strncmp(line, "rate:", 5) == 0) {
+                    out->hw_rate = atoi(line + 5);
+                }
+            }
+            fclose(bfp);
+        }
+        return 0;
     }
 
     int card = g_state.card_index;
@@ -1041,10 +1267,9 @@ void usbaudio_link_get_state(UsbLinkState *out) {
 }
 
 int usbaudio_link_is_eq_ready(const UsbLinkConfig *cfg) {
-    if (!cfg || !cfg->enabled) return 0;
-    return (g_state.daemon_alive && g_state.connected &&
-            g_state.card_index >= 0 &&
-            g_state.eq_plugin_installed && g_state.asound_hooked) ? 1 : 0;
+    if (!g_state.daemon_alive || !g_state.eq_plugin_installed || !g_state.asound_hooked) return 0;
+    if (cfg && cfg->enabled && g_state.connected && g_state.card_index >= 0) return 1;
+    return (g_state.builtin_card_index >= 0) ? 1 : 0;
 }
 
 int usbaudio_link_preset_count(void) {
@@ -1061,34 +1286,53 @@ const char *usbaudio_link_preset_id(int idx) {
     return g_presets[idx].id;
 }
 
-int usbaudio_link_set_eq_enabled(int enabled) {
+int usbaudio_link_set_eq_enabled_for(int is_builtin, int enabled) {
     if (!g_state.daemon_alive) return -1;
-    g_settings.eq_enabled = enabled ? 1 : 0;
-    return save_app_settings_and_shm();
+    if (is_builtin) g_settings.builtin_eq.eq_enabled = enabled ? 1 : 0;
+    else g_settings.eq_enabled = enabled ? 1 : 0;
+    return save_app_settings_and_shm(is_builtin ? 1 : 0);
 }
 
-int usbaudio_link_select_preset(int preset_idx) {
+int usbaudio_link_select_preset_for(int is_builtin, int preset_idx) {
     if (!g_state.daemon_alive) return -1;
     if (preset_idx < 0 || preset_idx >= g_preset_count) return -1;
     const LinkPreset *p = &g_presets[preset_idx];
-    snprintf(g_settings.active_preset_id, sizeof(g_settings.active_preset_id), "%s", p->id);
-    g_settings.eq_mode = p->eq_mode;
-    g_settings.auto_preamp = p->auto_preamp;
-    g_settings.preamp_db = p->preamp_db;
-    for (int i = 0; i < USBLINK_MAX_BANDS; i++) {
-        g_settings.bands[i] = p->bands[i];
+    if (is_builtin) {
+        snprintf(g_settings.builtin_eq.active_preset_id, sizeof(g_settings.builtin_eq.active_preset_id), "%s", p->id);
+        g_settings.builtin_eq.eq_mode = p->eq_mode;
+        g_settings.builtin_eq.auto_preamp = p->auto_preamp;
+        g_settings.builtin_eq.preamp_db = p->preamp_db;
+        for (int i = 0; i < USBLINK_MAX_BANDS; i++) g_settings.builtin_eq.bands[i] = p->bands[i];
+    } else {
+        snprintf(g_settings.active_preset_id, sizeof(g_settings.active_preset_id), "%s", p->id);
+        g_settings.eq_mode = p->eq_mode;
+        g_settings.auto_preamp = p->auto_preamp;
+        g_settings.preamp_db = p->preamp_db;
+        for (int i = 0; i < USBLINK_MAX_BANDS; i++) g_settings.bands[i] = p->bands[i];
     }
-    return save_app_settings_and_shm();
+    return save_app_settings_and_shm(is_builtin ? 1 : 0);
 }
 
-int usbaudio_link_select_preset_by_id(const char *preset_id) {
+int usbaudio_link_select_preset_by_id_for(int is_builtin, const char *preset_id) {
     if (!preset_id || !preset_id[0]) return -1;
     for (int i = 0; i < g_preset_count; i++) {
         if (strcmp(g_presets[i].id, preset_id) == 0) {
-            return usbaudio_link_select_preset(i);
+            return usbaudio_link_select_preset_for(is_builtin, i);
         }
     }
     return -1;
+}
+
+int usbaudio_link_set_eq_enabled(int enabled) {
+    return usbaudio_link_set_eq_enabled_for(0, enabled);
+}
+
+int usbaudio_link_select_preset(int preset_idx) {
+    return usbaudio_link_select_preset_for(0, preset_idx);
+}
+
+int usbaudio_link_select_preset_by_id(const char *preset_id) {
+    return usbaudio_link_select_preset_by_id_for(0, preset_id);
 }
 
 const char *usbaudio_link_hotplug_mode_label(int mode) {
